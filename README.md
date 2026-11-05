@@ -43,7 +43,7 @@ Run [scripts/check.ps1](scripts/check.ps1) for the complete local formatting, li
 
 ## Project structure
 
-- `apps/litecad-viewer`: the standalone viewer frontend and Windows product resources, version 0.1.2.
+- `apps/litecad-viewer`: the standalone viewer frontend and Windows product resources, version 0.1.3.
 - `crates/`: nine required CADCraft-derived geometry, document, file and rendering libraries, retaining their original names/version and notices.
 - `assets/viewer-icon`: the peregrine falcon application icon.
 
