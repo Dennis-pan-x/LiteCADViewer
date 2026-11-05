@@ -13,6 +13,7 @@ pub struct Diagnostics {
     pub mesh_jobs: u64,
     pub raster_jobs: u64,
     pub gpu_frames: u64,
+    pub gpu_groups: usize,
     pub first_view_ms: Option<f64>,
     pub drawing_first_view_ms: Option<f64>,
     pub benchmark: bool,
@@ -32,6 +33,7 @@ impl Diagnostics {
             mesh_jobs: 0,
             raster_jobs: 0,
             gpu_frames: 0,
+            gpu_groups: 0,
             first_view_ms: None,
             drawing_first_view_ms: None,
             benchmark,
@@ -74,7 +76,7 @@ impl Diagnostics {
             "initialization_ms":self.initialization_ms,"file_read_ms":self.read_ms,"parse_ms":self.parse_ms,
             "display_list_ms":self.list_ms,"mesh_prepare_ms":self.mesh_prepare_ms,
             "total_first_view_ms":self.first_view_ms,"drawing_first_view_ms":self.drawing_first_view_ms,
-            "gpu_draw_frames":self.gpu_frames,"gpu_mesh_jobs":self.mesh_jobs,"cpu_raster_jobs":self.raster_jobs,
+            "gpu_draw_frames":self.gpu_frames,"gpu_order_groups":self.gpu_groups,"gpu_mesh_jobs":self.mesh_jobs,"cpu_raster_jobs":self.raster_jobs,
             "settled_view_updates":self.samples.len(),"settled_view_median_ms":median,"settled_view_p95_ms":p95,
             "timing_note":"Native wall-clock settled view latency, including scheduling/presentation; not GPU execution timestamps."})
     }

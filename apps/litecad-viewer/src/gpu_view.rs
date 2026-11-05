@@ -30,7 +30,7 @@ pub fn build(d: &mut Document, view: View, dark: bool, device: Option<&wgpu::Dev
     let origin = gpu::choose_origin(&d.list.bounds, view.center, f64::from(view.height) / view.scale);
     let color = if d.space.is_paper() || !dark { crate::theme::PAPER } else { crate::theme::CANVAS };
     let bg = cadcraft_color::Rgb(color.r(), color.g(), color.b());
-    let mut data = gpu::build_ordered_mesh(&d.list, origin, bg, false);
+    let mut data = gpu::build_depth_ordered_mesh(&d.list, origin, bg, false);
     d.check_cancelled()?;
     if let Some(device) = device {
         data.upload_now(device);
@@ -56,7 +56,7 @@ mod tests {
         assert!(!cache.serves(view, true), "rebase once float precision would be lost");
     }
     #[test]
-    fn filled_geometry_after_a_line_preserves_primitive_order() {
+    fn opaque_fill_and_line_share_a_depth_batch() {
         use cadcraft_doc::{Common, Drawing, EntityKind, Line, Solid, Space};
         use cadcraft_geom::Vec3;
         let dir = tempfile::tempdir().expect("fresh directory");
@@ -76,7 +76,8 @@ mod tests {
         let mut doc = Document::open(&path).expect("read");
         let view = View::fit(&doc.list.bounds, 800, 600, 0.08);
         let frame = build(&mut doc, view, true, None).expect("GPU mesh");
-        assert!(!frame.data.breaks.is_empty(), "a later fill must draw after earlier lines");
+        assert_eq!((frame.data.line_vertices(), frame.data.tri_vertices()), (2, 6));
+        assert!(frame.data.breaks.is_empty(), "opaque geometry uses depth instead of a draw break");
     }
     #[test]
     fn mesh_preserves_infinite_lines_and_can_fall_back_to_cpu_without_writing_source() {

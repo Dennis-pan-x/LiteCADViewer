@@ -478,6 +478,24 @@ pub fn build(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
     build_space(d, space, opts, false)
 }
 
+/// Visible extents for the viewer's first-fit tolerance calculation.
+pub fn viewer_extents(d: &Drawing, space: &Space) -> Bounds2 {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(store) = d.space(space)
+        && store.len() >= 2 * PARALLEL_CHUNK
+    {
+        use rayon::prelude::*;
+        let entities: Vec<_> = store.iter().collect();
+        return entities
+            .par_chunks(PARALLEL_CHUNK)
+            .map(|chunk| {
+                chunk.iter().filter(|e| d.is_visible(e)).fold(Bounds2::EMPTY, |bounds, e| bounds.union(&cadcraft_doc::entity_bounds(d, e, 0)))
+            })
+            .reduce(|| Bounds2::EMPTY, |a, b| a.union(&b));
+    }
+    d.extents(space)
+}
+
 /// Like [`build`] but for plotting: layers marked "do not plot" (such as `Defpoints`) are left out.
 pub fn build_plot(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
     build_space(d, space, opts, true)

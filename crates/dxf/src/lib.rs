@@ -186,7 +186,7 @@ pub fn parse_with_limit(bytes: &[u8], max_tags: usize) -> Result<Vec<Tag>> {
     if tags > max_tags {
         return Err(DxfError::TooLarge { tags, limit: max_tags });
     }
-    parse_ascii_with_limit(&codepage::decode_ascii_file(bytes), max_tags)
+    parse_ascii_with_limit(&codepage::decode_ascii_file(bytes), max_tags, tags.min(1_000_000))
 }
 
 /// The four hex digits of a `\U+XXXX` escape starting at `chars[i]`, if there is one.
@@ -258,12 +258,12 @@ fn unescape_unicode(s: &str) -> String {
 }
 
 pub fn parse_ascii(text: &str) -> Result<Vec<Tag>> {
-    parse_ascii_with_limit(text, MAX_TAGS)
+    parse_ascii_with_limit(text, MAX_TAGS, 0)
 }
 
 #[allow(clippy::while_let_loop)]
-fn parse_ascii_with_limit(text: &str, max_tags: usize) -> Result<Vec<Tag>> {
-    let mut tags = Vec::new();
+fn parse_ascii_with_limit(text: &str, max_tags: usize, reserve: usize) -> Result<Vec<Tag>> {
+    let mut tags = Vec::with_capacity(reserve);
     let mut lines = text.lines().enumerate();
     loop {
         let Some((ln, code_line)) = lines.next() else { break };
@@ -275,7 +275,7 @@ fn parse_ascii_with_limit(text: &str, max_tags: usize) -> Result<Vec<Tag>> {
         let Some((_, val)) = lines.next() else { return Err(DxfError::Eof) };
         let v = typed(code, val);
         let v = match v {
-            Value::Str(s) => Value::Str(unescape_unicode(&s)),
+            Value::Str(s) if s.contains("\\U+") || s.contains("\\M+") => Value::Str(unescape_unicode(&s)),
             o => o,
         };
         tags.push(Tag { code, value: v });
@@ -530,8 +530,14 @@ pub struct Section {
     pub tags: Vec<Tag>,
 }
 
-/// Split a tag stream into sections.
-pub fn sections(tags: &[Tag]) -> Vec<Section> {
+/// A section that shares the original tags instead of cloning them.
+pub struct SectionRef<'a> {
+    pub name: String,
+    pub tags: &'a [Tag],
+}
+
+/// Split a tag stream into sections without allocating another copy of the tags.
+pub fn section_refs(tags: &[Tag]) -> Vec<SectionRef<'_>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < tags.len() {
@@ -543,7 +549,7 @@ pub fn sections(tags: &[Tag]) -> Vec<Section> {
             while j < tags.len() && !(tags.get(j).is_some_and(|t| t.code == 0 && t.str() == "ENDSEC")) {
                 j += 1;
             }
-            out.push(Section { name, tags: tags.get(start..j).unwrap_or(&[]).to_vec() });
+            out.push(SectionRef { name, tags: tags.get(start..j).unwrap_or(&[]) });
             i = j + 1;
         } else {
             i += 1;
@@ -552,17 +558,32 @@ pub fn sections(tags: &[Tag]) -> Vec<Section> {
     out
 }
 
-/// Split a run of tags into records starting at each code-0 tag: (type, tags after the 0).
-pub fn records(tags: &[Tag]) -> Vec<(String, Vec<Tag>)> {
-    let mut out: Vec<(String, Vec<Tag>)> = Vec::new();
-    for t in tags {
-        if t.code == 0 {
-            out.push((t.str(), Vec::new()));
-        } else if let Some(last) = out.last_mut() {
-            last.1.push(t.clone());
+/// Split a tag stream into owned sections.
+pub fn sections(tags: &[Tag]) -> Vec<Section> {
+    section_refs(tags).into_iter().map(|s| Section { name: s.name, tags: s.tags.to_vec() }).collect()
+}
+
+/// Borrow each record's groups after its code-0 type marker.
+pub fn record_refs(tags: &[Tag]) -> Vec<(String, &[Tag])> {
+    let mut out = Vec::new();
+    let mut open = None;
+    for (i, tag) in tags.iter().enumerate() {
+        if tag.code == 0 {
+            if let Some((kind, start)) = open.take() {
+                out.push((kind, tags.get(start..i).unwrap_or(&[])));
+            }
+            open = Some((tag.str(), i + 1));
         }
     }
+    if let Some((kind, start)) = open {
+        out.push((kind, tags.get(start..).unwrap_or(&[])));
+    }
     out
+}
+
+/// Split a run of tags into owned records starting at each code-0 tag.
+pub fn records(tags: &[Tag]) -> Vec<(String, Vec<Tag>)> {
+    record_refs(tags).into_iter().map(|(kind, tags)| (kind, tags.to_vec())).collect()
 }
 
 #[cfg(test)]

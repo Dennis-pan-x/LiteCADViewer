@@ -97,7 +97,7 @@ impl Document {
         Ok(result)
     }
     fn reset_tolerance(&mut self) {
-        let bounds = self.drawing.extents(&self.space);
+        let bounds = cadcraft_render::viewer_extents(&self.drawing, &self.space);
         let span = bounds.width().max(bounds.height());
         // At most half a pixel over a 4096-pixel fitted viewport. Deep zoom refines later.
         self.tolerance = if !bounds.is_empty() && span.is_finite() && span > 0.0 { (span / 8192.0).max(1e-10) } else { 0.01 };

@@ -27,11 +27,11 @@ use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt;
 
 /// Line/triangle vertex: position (2 × f32, relative to the origin) + sRGB colour (4 × u8,
-/// premultiplied by its alpha: transparent objects blend with what is under them).
-const VERTEX_SIZE: usize = 12;
+/// premultiplied by its alpha) + draw-order depth (f32).
+const VERTEX_SIZE: usize = 16;
 /// Wide-line / point instance: a, b (2 × f32 each) + colour (4 × u8) + width in points (f32) +
-/// length along its polyline before `a`, in world units (f32; dashing).
-const INSTANCE_SIZE: usize = 28;
+/// length along its polyline before `a` (f32; dashing) + draw-order depth (f32).
+const INSTANCE_SIZE: usize = 32;
 /// Vertices (or instances) per GPU buffer; divisible by 2 and 3 so no primitive straddles two.
 const CHUNK: usize = 4_194_300;
 /// Point markers are 1.5 × 1.5 points (as on the CPU path).
@@ -102,6 +102,7 @@ pub struct GpuTarget {
     /// The stencil buffer format of the render pass, when it has one (the native window asks
     /// for one): clipped viewports are clipped with it.
     pub stencil: Option<wgpu::TextureFormat>,
+    depth_order: bool,
 }
 
 /// CPU-side vertex data for one display list, waiting to be uploaded.
@@ -116,6 +117,7 @@ pub struct MeshData {
     /// The vertex buffers already created from this data (see [`MeshData::upload_now`]); the
     /// paint callback then only swaps them in.
     uploaded: Option<Uploaded>,
+    ordered: bool,
 }
 
 /// GPU buffers made ahead of the frame that draws them.
@@ -156,19 +158,21 @@ fn rel(p: Vec2, origin: Vec2) -> [f32; 2] {
     [(p.x - origin.x) as f32, (p.y - origin.y) as f32]
 }
 
-fn push_vertex(out: &mut Vec<u8>, p: [f32; 2], c: [u8; 4]) {
+fn push_vertex(out: &mut Vec<u8>, p: [f32; 2], c: [u8; 4], depth: f32) {
     out.extend_from_slice(&p[0].to_le_bytes());
     out.extend_from_slice(&p[1].to_le_bytes());
     out.extend_from_slice(&c);
+    out.extend_from_slice(&depth.to_le_bytes());
 }
 
-fn push_instance(out: &mut Vec<u8>, a: [f32; 2], b: [f32; 2], c: [u8; 4], width: f32, start: f32) {
+fn push_instance(out: &mut Vec<u8>, a: [f32; 2], b: [f32; 2], c: [u8; 4], width: f32, start: f32, depth: f32) {
     for v in [a[0], a[1], b[0], b[1]] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&c);
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&start.to_le_bytes());
+    out.extend_from_slice(&depth.to_le_bytes());
 }
 
 /// Lineweight in screen points for a primitive (as on the CPU path), or `None` for a hairline.
@@ -188,35 +192,59 @@ fn premultiplied(c: Rgb, a: u8) -> [u8; 4] {
 
 /// Convert a display list into vertex data relative to `origin`, colours resolved against `bg`.
 pub fn build_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) -> MeshData {
-    build_mesh_in(list, origin, bg, lwdisplay, false)
+    build_mesh_in(list, origin, bg, lwdisplay, false, false)
 }
 
 /// Viewer path: preserve primitive order and render XLINE/RAY in the same groups
 /// as masks and transparent fills. Infinite spans are extended in the shader,
 /// so camera changes do not rebuild their vertex data. Editor callers keep [`build_mesh`].
 pub fn build_ordered_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) -> MeshData {
-    build_mesh_in(list, origin, bg, lwdisplay, true)
+    build_mesh_in(list, origin, bg, lwdisplay, true, false)
 }
 
-fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ordered: bool) -> MeshData {
+/// Batch opaque geometry by pipeline while depth reproduces the original draw order.
+pub fn build_depth_ordered_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) -> MeshData {
+    build_mesh_in(list, origin, bg, lwdisplay, true, list.prims.len() <= MAX_DEPTH_RANKS)
+}
+
+// Eight float ULPs per rank. Keep values positive and away from the clear depth (1).
+// Larger lists retain the original ordered groups and constant depth.
+const MAX_DEPTH_RANKS: usize = 8_000_000;
+fn order_depth(index: usize) -> f32 {
+    f32::from_bits(0x3f00_0000u32.saturating_sub((index as u32).saturating_mul(8)))
+}
+
+fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ordered: bool, depth_order: bool) -> MeshData {
     let mut m = MeshData {
         lines: Vec::with_capacity(list.segment_count().saturating_mul(2 * VERTEX_SIZE)),
         tris: Vec::with_capacity(list.tris.len().saturating_mul(VERTEX_SIZE)),
         quads: Vec::new(),
         breaks: Vec::new(),
         uploaded: None,
+        ordered,
     };
     let mut previous_rank = 0;
-    for prim in &list.prims {
+    let mut previous_translucent = false;
+    for (index, prim) in list.prims.iter().enumerate() {
         let rank = match prim.kind {
             Kind::Tris | Kind::Mask => 0,
             Kind::Polyline if wide_width(prim.lw, lwdisplay).is_none() => 1,
             _ => 2,
         };
-        if ordered && prim.kind != Kind::Mask && rank < previous_rank {
+        let translucent = prim.kind != Kind::Mask && prim.alpha() != 255;
+        // Transparency needs painter's order across pipeline kinds. Opaque runs on
+        // either side must finish before/after it, even with depth testing.
+        let split = if depth_order {
+            index > 0 && (translucent != previous_translucent || (translucent && rank < previous_rank))
+        } else {
+            ordered && prim.kind != Kind::Mask && rank < previous_rank
+        };
+        if split {
             m.breaks.push([m.tri_vertices(), m.line_vertices(), m.quad_instances()]);
         }
         previous_rank = rank;
+        previous_translucent = translucent;
+        let depth = if depth_order { order_depth(index) } else { 0.0 };
         let col = premultiplied(prim.display_rgb(bg), prim.alpha());
         let pts = list.points(prim);
         match prim.kind {
@@ -224,15 +252,15 @@ fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ord
                 Some(w) => {
                     for s in pts.windows(2) {
                         if let [a, b] = s {
-                            push_instance(&mut m.quads, rel(*a, origin), rel(*b, origin), col, w, 0.0);
+                            push_instance(&mut m.quads, rel(*a, origin), rel(*b, origin), col, w, 0.0, depth);
                         }
                     }
                 }
                 None => {
                     for s in pts.windows(2) {
                         if let [a, b] = s {
-                            push_vertex(&mut m.lines, rel(*a, origin), col);
-                            push_vertex(&mut m.lines, rel(*b, origin), col);
+                            push_vertex(&mut m.lines, rel(*a, origin), col, depth);
+                            push_vertex(&mut m.lines, rel(*b, origin), col, depth);
                         }
                     }
                 }
@@ -240,22 +268,24 @@ fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ord
             Kind::Tris => {
                 for t in pts.as_chunks::<3>().0 {
                     for q in t {
-                        push_vertex(&mut m.tris, rel(*q, origin), col);
+                        push_vertex(&mut m.tris, rel(*q, origin), col, depth);
                     }
                 }
             }
             Kind::Mask => {
-                m.breaks.push([m.tri_vertices(), m.line_vertices(), m.quad_instances()]);
+                if !depth_order {
+                    m.breaks.push([m.tri_vertices(), m.line_vertices(), m.quad_instances()]);
+                }
                 for t in pts.as_chunks::<3>().0 {
                     for q in t {
-                        push_vertex(&mut m.tris, rel(*q, origin), [bg.0, bg.1, bg.2, 255]);
+                        push_vertex(&mut m.tris, rel(*q, origin), [bg.0, bg.1, bg.2, 255], depth);
                     }
                 }
             }
             Kind::Point => {
                 if let Some(q) = pts.first() {
                     let p = rel(*q, origin);
-                    push_instance(&mut m.quads, p, p, col, POINT_SIZE, 0.0);
+                    push_instance(&mut m.quads, p, p, col, POINT_SIZE, 0.0, depth);
                 }
             }
             // Drawn on the CPU each frame (clipped to the view).
@@ -273,6 +303,7 @@ fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ord
                         col,
                         if ray { -2.0 } else { -1.0 },
                         if ray { ray_start as f32 } else { 0.0 },
+                        depth,
                     );
                 }
             }
@@ -295,7 +326,7 @@ pub fn build_highlight_mesh(list: &DisplayList, prims: &[usize], origin: Vec2, c
                 let mut run = 0.0;
                 for s in pts.windows(2) {
                     if let [a, b] = s {
-                        push_instance(&mut m.quads, rel(*a, origin), rel(*b, origin), color, width, run as f32);
+                        push_instance(&mut m.quads, rel(*a, origin), rel(*b, origin), color, width, run as f32, 0.0);
                         run += a.dist(*b);
                     }
                 }
@@ -303,14 +334,14 @@ pub fn build_highlight_mesh(list: &DisplayList, prims: &[usize], origin: Vec2, c
             Kind::Point => {
                 if let Some(q) = pts.first() {
                     let p = rel(*q, origin);
-                    push_instance(&mut m.quads, p, p, color, 3.0, 0.0);
+                    push_instance(&mut m.quads, p, p, color, 3.0, 0.0, 0.0);
                 }
             }
             Kind::Tris if !dashed => {
                 let fill = translucent(color, HIGHLIGHT_FILL_ALPHA);
                 for t in pts.as_chunks::<3>().0 {
                     for q in t {
-                        push_vertex(&mut m.tris, rel(*q, origin), fill);
+                        push_vertex(&mut m.tris, rel(*q, origin), fill, 0.0);
                     }
                 }
             }
@@ -319,7 +350,7 @@ pub fn build_highlight_mesh(list: &DisplayList, prims: &[usize], origin: Vec2, c
                     let mut run = 0.0;
                     for s in line.windows(2) {
                         if let [a, b] = s {
-                            push_instance(&mut m.quads, rel(*a, origin), rel(*b, origin), color, width, run as f32);
+                            push_instance(&mut m.quads, rel(*a, origin), rel(*b, origin), color, width, run as f32, 0.0);
                             run += a.dist(*b);
                         }
                     }
@@ -422,6 +453,7 @@ struct Layer {
     tris: Vec<Batch>,
     quads: Vec<Batch>,
     breaks: Vec<[usize; 3]>,
+    bundle: Option<wgpu::RenderBundle>,
 }
 
 struct Resources {
@@ -431,6 +463,7 @@ struct Resources {
     /// With a stencil buffer: the pipelines of [`Stencil::Mask`] and [`Stencil::Inside`].
     clipped: Option<ClipPipelines>,
     linear_out: bool,
+    target: GpuTarget,
     layers: Vec<Layer>,
 }
 
@@ -483,9 +516,10 @@ fn out_color(c: vec4<f32>) -> vec4<f32> {
 }
 
 @vertex
-fn vs_line(@location(0) pos: vec2<f32>, @location(1) color: vec4<f32>) -> VOut {
+fn vs_line(@location(0) pos: vec2<f32>, @location(1) color: vec4<f32>, @location(2) depth: f32) -> VOut {
     var o: VOut;
     o.pos = px_to_clip(to_px(pos));
+    o.pos.z = depth;
     o.color = out_color(color);
     o.along = 0.0;
     return o;
@@ -499,6 +533,7 @@ fn vs_quad(
     @location(2) color: vec4<f32>,
     @location(3) width: f32,
     @location(4) start: f32,
+    @location(5) depth: f32,
 ) -> VOut {
     var pa = to_px(a);
     var pb = to_px(b);
@@ -533,6 +568,7 @@ fn vs_quad(
     let along = mix(pa - dir * hw, pb + dir * hw, t);
     var o: VOut;
     o.pos = px_to_clip(along + n * hw * s);
+    o.pos.z = depth;
     o.color = out_color(color);
     o.along = start * view.a.z + mix(-hw, len + hw, t);
     return o;
@@ -551,12 +587,13 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
 "#;
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4];
+    const ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Float32];
     wgpu::VertexBufferLayout { array_stride: VERTEX_SIZE as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &ATTRS }
 }
 
 fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Float32, 4 => Float32];
+    const ATTRS: [wgpu::VertexAttribute; 6] =
+        wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Float32, 4 => Float32, 5 => Float32];
     wgpu::VertexBufferLayout { array_stride: INSTANCE_SIZE as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &ATTRS }
 }
 
@@ -588,7 +625,7 @@ impl Resources {
                 layout: &bgl,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
             });
-            Layer { uniform, bind_group, key: None, lines: Vec::new(), tris: Vec::new(), quads: Vec::new(), breaks: Vec::new() }
+            Layer { uniform, bind_group, key: None, lines: Vec::new(), tris: Vec::new(), quads: Vec::new(), breaks: Vec::new(), bundle: None }
         };
         // A render pass with a stencil buffer needs every pipeline to name its format; only the
         // clipped-viewport pipelines read or write it.
@@ -599,6 +636,15 @@ impl Resources {
             pass_op,
         };
         let stencil_state = |s: Stencil| {
+            if target.depth_order {
+                return Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                });
+            }
             target.stencil.map(|format| {
                 let stencil = match s {
                     Stencil::Off => wgpu::StencilState::default(),
@@ -653,6 +699,7 @@ impl Resources {
                 quad: pipeline("cad_clip_quads", "vs_quad", TriangleList, instance_layout(), Stencil::Inside),
             }),
             linear_out: target.format.is_srgb(),
+            target,
             layers: (0..=LAYER_MASK).map(|_| layer()).collect(),
         }
     }
@@ -750,11 +797,27 @@ pub fn install_with_samples(
     stencil: Option<wgpu::TextureFormat>,
     sample_count: u32,
 ) -> GpuTarget {
+    install_canvas(rs, faults, stencil, sample_count, false)
+}
+
+/// Install the ordered viewer renderer into a Depth32Float host pass.
+pub fn install_with_depth_order(rs: &egui_wgpu::RenderState, faults: &Arc<GpuFaults>, sample_count: u32) -> GpuTarget {
+    install_canvas(rs, faults, None, sample_count, true)
+}
+
+fn install_canvas(
+    rs: &egui_wgpu::RenderState,
+    faults: &Arc<GpuFaults>,
+    stencil: Option<wgpu::TextureFormat>,
+    sample_count: u32,
+    depth_order: bool,
+) -> GpuTarget {
     let f = Arc::clone(faults);
     rs.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| f.error(e.to_string())));
     let f = Arc::clone(faults);
     rs.device.set_device_lost_callback(move |reason, message| f.device_lost(reason, message));
-    let target = GpuTarget { format: rs.target_format, sample_count: sample_count.max(1), stencil: stencil.filter(|s| s.has_stencil_aspect()) };
+    let target =
+        GpuTarget { format: rs.target_format, sample_count: sample_count.max(1), stencil: stencil.filter(|s| s.has_stencil_aspect()), depth_order };
     let res = Resources::new(&rs.device, target);
     rs.renderer.write().callback_resources.insert(res);
     log::info!("gpu canvas: target {:?}, stencil {:?}", rs.target_format, target.stencil);
@@ -772,6 +835,8 @@ impl egui_wgpu::CallbackTrait for CanvasCallback {
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(res) = resources.get_mut::<Resources>() else { return Vec::new() };
         let linear_out = res.linear_out;
+        let target = res.target;
+        let pipelines = [&res.tri_pipeline, &res.line_pipeline, &res.quad_pipeline];
         let Some(res) = res.layers.get_mut(self.layer) else { return Vec::new() };
         if res.key != Some(self.key) {
             let pending = self.slot.lock().ok().and_then(|mut s| s.take());
@@ -783,6 +848,30 @@ impl egui_wgpu::CallbackTrait for CanvasCallback {
                     (res.lines, res.tris, res.quads) = (u.lines, u.tris, u.quads);
                 }
                 res.breaks = m.breaks;
+                res.bundle = if m.ordered && target.stencil.is_none() && self.stencil == Stencil::Off {
+                    let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                        label: Some("viewer drawing commands"),
+                        color_formats: &[Some(target.format)],
+                        sample_count: target.sample_count,
+                        depth_stencil: target.depth_order.then_some(wgpu::RenderBundleDepthStencil {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_read_only: false,
+                            stencil_read_only: true,
+                        }),
+                        ..Default::default()
+                    });
+                    encoder.set_bind_group(0, &res.bind_group, &[]);
+                    visit_draws(res, false, |i, batch, range| {
+                        if let Some(pipeline) = pipelines.get(i) {
+                            encoder.set_pipeline(pipeline);
+                            encoder.set_vertex_buffer(0, Some(batch.buffer.slice(..)));
+                            if i == 2 { encoder.draw(0..6, range) } else { encoder.draw(range, 0..1) }
+                        }
+                    });
+                    Some(encoder.finish(&wgpu::RenderBundleDescriptor::default()))
+                } else {
+                    None
+                };
                 res.key = Some(self.key);
             }
         }
@@ -811,6 +900,10 @@ impl egui_wgpu::CallbackTrait for CanvasCallback {
         }
         // Whole-screen device pixels; egui already set the scissor to the canvas clip rect.
         pass.set_viewport(0.0, 0.0, sw as f32, sh as f32, 0.0, 1.0);
+        if let Some(bundle) = &res.bundle {
+            pass.execute_bundles(std::iter::once(bundle));
+            return;
+        }
         pass.set_bind_group(0, &res.bind_group, &[]);
         let (tri, line, quad) = match (self.stencil, &shared.clipped) {
             (Stencil::Off, _) => (&shared.tri_pipeline, &shared.line_pipeline, &shared.quad_pipeline),
@@ -823,27 +916,29 @@ impl egui_wgpu::CallbackTrait for CanvasCallback {
         if self.stencil != Stencil::Off {
             pass.set_stencil_reference(1);
         }
-        let mask = self.stencil == Stencil::Mask;
-        // Draw-order groups split at each wipeout; without wipeouts there is one group.
-        let total = |bs: &[Batch]| bs.iter().map(|b| b.count as usize).sum::<usize>();
-        let all = [total(&res.tris), if mask { 0 } else { total(&res.lines) }, if mask { 0 } else { total(&res.quads) }];
-        let mut from = [0usize; 3];
-        for to in res.breaks.iter().copied().chain(std::iter::once(all)) {
-            for (i, (pipeline, batches)) in [(tri, &res.tris), (line, &res.lines), (quad, &res.quads)].into_iter().enumerate() {
-                let parts = batch_ranges(batches.iter().map(|b| b.count), from[i]..to[i]);
-                if parts.is_empty() {
-                    continue;
-                }
+        visit_draws(res, self.stencil == Stencil::Mask, |i, batch, range| {
+            if let Some(pipeline) = [tri, line, quad].get(i) {
                 pass.set_pipeline(pipeline);
-                for (j, r) in parts {
-                    let Some(b) = batches.get(j) else { continue };
-                    pass.set_vertex_buffer(0, b.buffer.slice(..));
-                    // Quads are instanced: six vertices per instance.
-                    if i == 2 { pass.draw(0..6, r) } else { pass.draw(r, 0..1) }
+                pass.set_vertex_buffer(0, Some(batch.buffer.slice(..)));
+                if i == 2 { pass.draw(0..6, range) } else { pass.draw(range, 0..1) }
+            }
+        });
+    }
+}
+
+fn visit_draws(res: &Layer, mask: bool, mut draw: impl FnMut(usize, &Batch, std::ops::Range<u32>)) {
+    let total = |bs: &[Batch]| bs.iter().map(|b| b.count as usize).sum::<usize>();
+    let all = [total(&res.tris), if mask { 0 } else { total(&res.lines) }, if mask { 0 } else { total(&res.quads) }];
+    let mut from = [0usize; 3];
+    for to in res.breaks.iter().copied().chain(std::iter::once(all)) {
+        for (i, batches) in [&res.tris, &res.lines, &res.quads].into_iter().enumerate() {
+            for (j, range) in batch_ranges(batches.iter().map(|b| b.count), from[i]..to[i]) {
+                if let Some(batch) = batches.get(j) {
+                    draw(i, batch, range);
                 }
             }
-            from = to;
         }
+        from = to;
     }
 }
 
@@ -868,6 +963,32 @@ mod tests {
     use super::*;
     use cadcraft_doc::Handle;
     use cadcraft_render::DPrim;
+
+    #[test]
+    fn opaque_depth_batches_preserve_order_without_splitting_at_each_kind() {
+        let mut drawing = list();
+        drawing.prims.truncate(3);
+        let original = drawing.prims.clone();
+        for _ in 0..32 {
+            drawing.prims.extend(original.iter().cloned());
+        }
+        let mesh = build_depth_ordered_mesh(&drawing, Vec2::ZERO, Rgb(0, 0, 0), false);
+        assert!(mesh.breaks.is_empty());
+        let line_depth = f32::from_le_bytes(mesh.lines[12..16].try_into().expect("line depth"));
+        let fill_depth = f32::from_le_bytes(mesh.tris[12..16].try_into().expect("fill depth"));
+        let point_depth = f32::from_le_bytes(mesh.quads[28..32].try_into().expect("point depth"));
+        assert!(point_depth < fill_depth && fill_depth < line_depth);
+        assert!(order_depth(MAX_DEPTH_RANKS - 1) > 0.0);
+    }
+
+    #[test]
+    fn translucent_primitives_split_opaque_depth_batches() {
+        let mut drawing = list();
+        drawing.prims.truncate(3);
+        drawing.prims[1].transparency = 50;
+        let mesh = build_depth_ordered_mesh(&drawing, Vec2::ZERO, Rgb(0, 0, 0), false);
+        assert_eq!(mesh.breaks, [[0, 4, 0], [3, 4, 0]]);
+    }
 
     #[test]
     fn surface_config_prefers_low_latency_where_asked_and_honours_override() {
@@ -965,7 +1086,7 @@ mod tests {
         assert_eq!(&m.lines[0..8], &[0u8; 8]);
         // Colour 7 on a white background inverts to black (display_rgb).
         assert_eq!(&m.lines[8..12], &[0, 0, 0, 255]);
-        let x = f32::from_le_bytes([m.lines[12], m.lines[13], m.lines[14], m.lines[15]]);
+        let x = f32::from_le_bytes(m.lines[VERTEX_SIZE..VERTEX_SIZE + 4].try_into().expect("vertex x"));
         assert_eq!(x, 1.0);
     }
 

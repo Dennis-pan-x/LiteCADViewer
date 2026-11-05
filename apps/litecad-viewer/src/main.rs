@@ -93,7 +93,7 @@ impl Viewer {
             if cpu || info.device_type == egui_wgpu::wgpu::DeviceType::Cpu {
                 return None;
             }
-            let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu::install_with_samples(rs, &gpu_faults, None, 4)));
+            let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu::install_with_depth_order(rs, &gpu_faults, 4)));
             (installed.is_ok() && gpu_faults.take().is_none()).then(|| rs.device.clone())
         });
         let gpu_available = device.is_some();
@@ -235,6 +235,7 @@ impl Viewer {
                     self.inflight = false;
                     if self.use_gpu {
                         let frame = *frame;
+                        self.diagnostics.gpu_groups = frame.data.breaks.len().saturating_add(1);
                         if let Ok(mut slot) = self.gpu_slot.lock() {
                             *slot = Some(frame.data);
                         }
@@ -661,6 +662,7 @@ fn main() -> eframe::Result {
     }
     let mut options = eframe::NativeOptions {
         multisampling: 4,
+        depth_buffer: 32,
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_min_inner_size([760.0, 500.0]).with_drag_and_drop(true),
         ..Default::default()
     };
