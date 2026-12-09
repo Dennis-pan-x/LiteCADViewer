@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-42 -22 1112 1112" width="1024" height="1024">
+<title>三角尺、工程图纸与金色折纸鸟</title>
+<defs>
+ <linearGradient id="steel" x2="1" y2="1"><stop stop-color="#36434e"/><stop offset=".58" stop-color="#202a34"/><stop offset="1" stop-color="#303a45"/></linearGradient>
+ <linearGradient id="gold" x2=".78" y2="1"><stop stop-color="#ffd053"/><stop offset=".55" stop-color="#ffb517"/><stop offset="1" stop-color="#ed8d00"/></linearGradient>
+ <linearGradient id="fold" x2="1" y2=".85"><stop stop-color="#ad6100"/><stop offset=".44" stop-color="#ffb41c"/><stop offset="1" stop-color="#ed9200"/></linearGradient>
+ <clipPath id="page"><path d="M217 110H646V232H773L698 485 263 296 243 298 207 246V122Q207 110 217 110Z"/></clipPath>
+ <marker id="arrow" markerWidth="12" markerHeight="12" refX="9" refY="6" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M2 1 9 6 2 11" fill="none" stroke="#f3f6f8" stroke-width="2"/></marker>
+ <g id="target" fill="none" stroke="#f3f6f8" stroke-width="4"><circle r="32"/><path d="M-50 0H50M0-50V50"/></g>
+</defs>
+<path fill="url(#steel)" d="M217 110H646V232H780L699 486 263 298 243 299 207 246V122Q207 110 217 110ZM654 111 777 227H654Z"/>
+<g clip-path="url(#page)" fill="none" stroke="#dce6eb">
+ <path opacity=".56" stroke-width="2" d="M242 228H622M241 283H694M242 339H694M243 394H694M300 172V430M357 172V441M414 172V453M471 172V465M528 172V476M582 172V487M638 283V490M694 283V490"/>
+ <path stroke-width="3.5" stroke-dasharray="13 9" d="M527 174V475M244 283H699"/>
+ <path stroke-width="3" marker-start="url(#arrow)" marker-end="url(#arrow)" d="M249 157H576"/>
+ <path stroke-width="3" d="M243 141V177M581 141V177"/>
+ <path stroke-width="4" marker-end="url(#arrow)" d="M730 401V264"/>
+ <use href="#target" x="527" y="283"/>
+</g>
+<path fill="url(#steel)" fill-rule="evenodd" d="M15 62 537 644 393 877 866 596 749 746V873L854 988H15ZM207 557V788H424Z"/>
+<path fill="#58626d" opacity=".42" d="M865 595 749 746V873L624 748Z"/>
+<path d="M26 167H61M26 220H61M26 271H61M26 301Q46 299 60 309M26 367H61M26 416H61M26 470H61M26 523H61M26 576H61M26 628H61M26 682H61M26 733H61M26 787H61M26 839H61M26 891H61M124 938V979M178 945V979M235 938V979M289 945V979M344 938V979M395 945V979M452 938V979M507 944V979M561 938V979" fill="none" stroke="#edf3f6" stroke-width="4" stroke-linecap="round"/>
+<g fill="none" stroke="#edf3f6">
+ <path d="M105 238V884M124 896H555" stroke-width="5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+ <path d="M92 229H120M92 891H120M123 881V913M561 881V913" stroke-width="4"/>
+ <path d="M15 977 208 786M208 788H77M208 788V977" stroke-width="2" stroke-dasharray="12 8" opacity=".57"/>
+</g>
+<use href="#target" x="210" y="486"/><use href="#target" x="653" y="896"/>
+<path fill="url(#gold)" d="M274 308 867 576 544 643Z"/>
+<path fill="url(#fold)" d="M544 643 867 576 410 862Z"/>
+<path fill="url(#gold)" d="M697 487 817 316 912 297 882 571Z"/>
+<path fill="url(#gold)" d="M922 300 1018 352 915 378Z"/>
+<path fill="none" stroke="#ffe3a0" stroke-width="1.5" opacity=".65" d="M278 311 544 643 410 862M698 487 817 316 912 297M922 300 1018 352"/>
+</svg>

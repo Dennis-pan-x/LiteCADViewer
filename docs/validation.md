@@ -1,3 +1,41 @@
+# LiteCADViewer 0.1.5 SVG icon validation
+
+Validated on 2026-12-07. viewer-master.svg is byte-identical to the
+user-supplied transparent SVG. PNG and ICO assets were rendered directly
+from that SVG. The 1024-pixel master has 502,534 fully transparent pixels;
+the external background and corner alpha remain zero.
+
+All nine PE icon payloads in the release EXE match the SVG-derived ICO.
+The native GPU capture shows the transparent icon in the toolbar. Fresh
+DXF/DWG opening, malformed-input handling, PDF export and all 687 workspace
+tests passed, along with formatting and Clippy checks.
+
+The 0.1.5 MSI uses the same tested installer recipe as 0.1.4, with a new
+product code and cached shortcut icon location. Existing user windows were
+left open; the local installed copy has not been upgraded in this run.
+
+## Previous installer validation
+
+# LiteCADViewer 0.1.4 installer validation
+
+Validated on 2026-12-07. The icon master is byte-identical to the user-supplied
+1024 x 1024 origami-bird/drafting-tools PNG. Its original white background and
+composition are preserved; PNG/ICO exports only resize the supplied picture.
+
+The release executable contains all nine expected PE icon payloads. The MSI
+was installed and repaired successfully with Windows Installer (exit 0).
+The installed executable matches the package; desktop and Start menu shortcuts
+point to it, and both cached shortcut icons match the source ICO by SHA-256.
+The MSI removes the obsolete pre-MSI uninstall entry when migrating.
+
+Fresh DXF, DWG, PDF-export and malformed-input acceptance passed using the
+installed executable. A fresh native DWG screenshot shows the supplied icon
+in the toolbar and confirms GPU rendering (RTX 5060 / DirectX 12).
+Formatting, Clippy and all 687 workspace tests passed. This is a Windows x64
+preview; independent DWG compatibility limits below still apply.
+
+## Previous validation
+
 # LiteCADViewer 0.1.2 validation
 
 Validation date: 2026-10-19. Windows x64, Rust 1.99.1, NVIDIA GeForce RTX 5060 / DirectX 12. This record concerns the executable built from the independent LiteCAD workspace, not a renamed copy of an older CADCraft executable.

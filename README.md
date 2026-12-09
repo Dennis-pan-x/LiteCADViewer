@@ -18,7 +18,7 @@ An independent desktop application for reviewing CAD drawings, maintained by **D
 - Measure between two freely picked points and export the current space to a new PDF.
 - English-only interface. Source drawings are opened read-only; there is no entity editing, drawing save or autosave.
 
-Extract the Windows package and run **LiteCADViewer.exe**. The current release is a Windows x64 portable preview; runtime behavior on other systems has not been validated.
+For the Windows installer, double-click **LiteCADViewer-0.1.5-windows-x64-setup.msi** and choose Install. It creates desktop and Start menu shortcuts and registers DWG/DXF/DWT Open With entries. Alternatively, extract the portable ZIP and run **LiteCADViewer.exe**. This preview targets Windows x64. Validation covers Windows x64.
 
 ## Scope and limits
 
@@ -43,9 +43,9 @@ Run [scripts/check.ps1](scripts/check.ps1) for the complete local formatting, li
 
 ## Project structure
 
-- `apps/litecad-viewer`: the standalone viewer frontend and Windows product resources, version 0.1.3.
+- `apps/litecad-viewer`: the standalone viewer frontend and Windows product resources, version 0.1.5.
 - `crates/`: nine required CADCraft-derived geometry, document, file and rendering libraries, retaining their original names/version and notices.
-- `assets/viewer-icon`: the peregrine falcon application icon.
+- `assets/viewer-icon`: the origami bird and drafting tools application icon.
 
 This repository is the independent **LiteCADViewer application**. The separate [CADCraft component PR #1606](https://github.com/storytold/cadcraft/pull/1606) is related upstream technical work, not the product's home.
 
