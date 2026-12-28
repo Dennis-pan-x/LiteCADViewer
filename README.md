@@ -12,13 +12,13 @@ An independent desktop application for reviewing CAD drawings, maintained by **D
 
 ## Features
 
-- Open DWG, DXF and DWT drawings, including drag-and-drop.
+- Open multiple DWG, DXF and DWT drawings in tabs using multi-select or drag-and-drop.
 - Hardware GPU rendering with four-sample antialiasing and cached geometry during navigation; CPU fallback available.
 - Fit to drawing, filter layers, toggle visibility temporarily, and switch model/layout spaces.
 - Measure between two freely picked points and export the current space to a new PDF.
 - English-only interface. Source drawings are opened read-only; there is no entity editing, drawing save or autosave.
 
-For the Windows installer, double-click **LiteCADViewer-0.1.5-windows-x64-setup.msi** and choose Install. It creates desktop and Start menu shortcuts and registers DWG/DXF/DWT Open With entries. Alternatively, extract the portable ZIP and run **LiteCADViewer.exe**. This preview targets Windows x64. Validation covers Windows x64.
+For the Windows installer, double-click **LiteCADViewer-0.1.8-windows-x64-setup.msi** and choose Install. It creates desktop and Start menu shortcuts and registers DWG/DXF/DWT Open With entries. Alternatively, extract the portable ZIP and run **LiteCADViewer.exe**. This preview targets Windows x64. Validation covers Windows x64.
 
 ## Scope and limits
 
@@ -43,7 +43,7 @@ Run [scripts/check.ps1](scripts/check.ps1) for the complete local formatting, li
 
 ## Project structure
 
-- `apps/litecad-viewer`: the standalone viewer frontend and Windows product resources, version 0.1.5.
+- `apps/litecad-viewer`: the standalone viewer frontend and Windows product resources, version 0.1.8.
 - `crates/`: nine required CADCraft-derived geometry, document, file and rendering libraries, retaining their original names/version and notices.
 - `assets/viewer-icon`: the origami bird and drafting tools application icon.
 

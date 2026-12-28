@@ -1,6 +1,6 @@
 //! Viewer GPU meshes and their view-independent cache. The backend is shared with the editor.
 use crate::document::Document;
-use cadcraft_geom::Vec2;
+use cadcraft_geom::{Bounds2, Vec2};
 use cadcraft_render::raster::View;
 use cadcraft_render_wgpu as gpu;
 use egui_wgpu::wgpu;
@@ -14,6 +14,7 @@ pub struct Cache {
     pub origin: Vec2,
     pub tolerance: f64,
     pub dark: bool,
+    region: Option<Bounds2>,
 }
 
 impl Cache {
@@ -21,7 +22,10 @@ impl Cache {
         let offset_pixels = (self.origin.x - view.center.x).abs().max((self.origin.y - view.center.y).abs()) * view.scale;
         // Keep the existing origin while f32 position/uniform rounding stays below
         // a quarter pixel. A continuously changing origin grid defeats deep-zoom caching.
-        self.dark == dark && self.tolerance * view.scale <= 0.5 && offset_pixels <= 1_000_000.0
+        self.dark == dark
+            && self.tolerance * view.scale <= 0.5
+            && offset_pixels <= 1_000_000.0
+            && self.region.is_none_or(|r| r.contains_box(&view.world_bounds().expand(2.0 / view.scale)))
     }
 }
 
@@ -30,24 +34,34 @@ pub fn build(d: &mut Document, view: View, dark: bool, device: Option<&wgpu::Dev
     let origin = gpu::choose_origin(&d.list.bounds, view.center, f64::from(view.height) / view.scale);
     let color = if d.space.is_paper() || !dark { crate::theme::PAPER } else { crate::theme::CANVAS };
     let bg = cadcraft_color::Rgb(color.r(), color.g(), color.b());
-    let mut data = gpu::build_depth_ordered_mesh(&d.list, origin, bg, false);
+    let visible = view.world_bounds();
+    let region = if d.list.prims.len() >= 50_000 && !visible.contains_box(&d.list.bounds) {
+        let margin = visible.width().max(visible.height());
+        let padded = visible.expand(margin);
+        (!padded.contains_box(&d.list.bounds)).then_some(padded)
+    } else {
+        None
+    };
+    let mut data = match region {
+        Some(bounds) => gpu::build_view_mesh(&d.list, origin, bg, bounds),
+        None => gpu::build_depth_ordered_mesh(&d.list, origin, bg, false),
+    };
     d.check_cancelled()?;
     if let Some(device) = device {
         data.upload_now(device);
     }
     d.check_cancelled()?;
-    Ok(Frame { data, cache: Cache { origin, tolerance: d.tolerance, dark } })
+    Ok(Frame { data, cache: Cache { origin, tolerance: d.tolerance, dark, region } })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cadcraft_geom::Bounds2;
     #[test]
     fn deep_zoom_keeps_a_precise_existing_origin_across_small_zoom_steps() {
         let bounds = Bounds2::new(Vec2::ZERO, Vec2::new(1e6, 1e6));
         let mut view = View { center: Vec2::new(123456.7, 654321.2), scale: 100.0, width: 1600, height: 1000 };
-        let cache = Cache { origin: gpu::choose_origin(&bounds, view.center, 10.0), tolerance: 0.001, dark: true };
+        let cache = Cache { origin: gpu::choose_origin(&bounds, view.center, 10.0), tolerance: 0.001, dark: true, region: None };
         for _ in 0..30 {
             view.scale *= 1.002;
             assert!(cache.serves(view, true), "small zoom steps must not re-upload a precise mesh");
@@ -104,7 +118,7 @@ mod tests {
     #[test]
     fn camera_changes_reuse_mesh_but_precision_and_background_changes_do_not() {
         let bounds = Bounds2::new(Vec2::ZERO, Vec2::new(1000.0, 1000.0));
-        let cache = Cache { origin: bounds.center(), tolerance: 0.1, dark: true };
+        let cache = Cache { origin: bounds.center(), tolerance: 0.1, dark: true, region: None };
         let mut view = View::fit(&bounds, 1600, 1000, 0.08);
         assert!(cache.serves(view, true));
         view.center.x += 100.0;

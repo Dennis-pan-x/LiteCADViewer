@@ -16,6 +16,32 @@ fn sample() -> Drawing {
     d
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tiled_view_preserves_lines_and_masks_across_tile_edges() {
+    let mut list = DisplayList::default();
+    let prim = |kind, start, len| DPrim { handle: Handle(1), color: Rgb(240, 80, 60), aci7: false, lw: 0.0, transparency: 0, kind, start, len };
+    // An odd-sized image and partial edge tiles exercise both guard bands.
+    for row in 0..4096 {
+        let y = (row % 360) as f64 + 0.5;
+        let start = list.verts.len() as u32;
+        list.verts.extend([Vec2::new(10.5, y), Vec2::new(492.5, y)]);
+        list.prims.push(prim(Kind::Polyline, start, 2));
+    }
+    list.tris.extend([Vec2::new(120., 80.), Vec2::new(420., 80.), Vec2::new(120., 380.)]);
+    list.prims.push(prim(Kind::Mask, 0, 3));
+    list.prims.push(prim(Kind::Polyline, 320, 2));
+    let view = View { center: Vec2::new(251.5, 190.5), scale: 1.0, width: 503, height: 381 };
+    let options = RasterOptions::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let reference = render(&list, &view, &options).unwrap();
+    let tiled = raster::render_viewer(&list, &view, options.background, &cancel).unwrap();
+    let different = reference.data().iter().zip(tiled.data()).filter(|(a, b)| a != b).count();
+    assert_eq!(different, 0);
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(raster::render_viewer(&list, &view, options.background, &cancel).is_none());
+}
+
 #[test]
 fn builds_lines_and_circles() {
     let d = sample();

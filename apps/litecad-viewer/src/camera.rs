@@ -42,9 +42,30 @@ pub fn raster_size(width: f32, height: f32, ppp: f32) -> (u32, u32, f32) {
     ((width * density).round().clamp(1.0, 4096.0) as u32, (height * density).round().clamp(1.0, 4096.0) as u32, density)
 }
 
+/// Extra raster pixels allow short pans to reuse the exact same drawing scale.
+/// Even padding keeps the original screen centre on the same pixel grid.
+pub fn padded_view(mut view: cadcraft_render::raster::View) -> cadcraft_render::raster::View {
+    let pad = |size: u32| size + 2 * (size / 8).min(128).min(4096u32.saturating_sub(size) / 2);
+    view.width = pad(view.width);
+    view.height = pad(view.height);
+    view
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pan_margin_preserves_scale_and_covers_short_drags() {
+        let mut view = cadcraft_render::raster::View { center: cadcraft_geom::Vec2::ZERO, scale: 2.0, width: 1280, height: 719 };
+        let padded = padded_view(view);
+        assert_eq!(padded.scale, view.scale);
+        view.center.x += 50.0;
+        assert!(padded.world_bounds().contains_box(&view.world_bounds()));
+        view.center.x += 100.0;
+        assert!(!padded.world_bounds().contains_box(&view.world_bounds()));
+        assert_eq!(padded_view(cadcraft_render::raster::View { width: 4095, ..view }).width, 4095);
+    }
 
     #[test]
     fn zoom_keeps_the_drawing_point_under_the_cursor() {

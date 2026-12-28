@@ -192,19 +192,25 @@ fn premultiplied(c: Rgb, a: u8) -> [u8; 4] {
 
 /// Convert a display list into vertex data relative to `origin`, colours resolved against `bg`.
 pub fn build_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) -> MeshData {
-    build_mesh_in(list, origin, bg, lwdisplay, false, false)
+    build_mesh_in(list, origin, bg, lwdisplay, false, false, None)
 }
 
 /// Viewer path: preserve primitive order and render XLINE/RAY in the same groups
 /// as masks and transparent fills. Infinite spans are extended in the shader,
 /// so camera changes do not rebuild their vertex data. Editor callers keep [`build_mesh`].
 pub fn build_ordered_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) -> MeshData {
-    build_mesh_in(list, origin, bg, lwdisplay, true, false)
+    build_mesh_in(list, origin, bg, lwdisplay, true, false, None)
 }
 
 /// Batch opaque geometry by pipeline while depth reproduces the original draw order.
 pub fn build_depth_ordered_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) -> MeshData {
-    build_mesh_in(list, origin, bg, lwdisplay, true, list.prims.len() <= MAX_DEPTH_RANKS)
+    build_mesh_in(list, origin, bg, lwdisplay, true, list.prims.len() <= MAX_DEPTH_RANKS, None)
+}
+
+/// Upload a neighbourhood for deep zoom. Keep original indices for depth
+/// ordering and always include rays and construction lines.
+pub fn build_view_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, area: Bounds2) -> MeshData {
+    build_mesh_in(list, origin, bg, false, true, list.prims.len() <= MAX_DEPTH_RANKS, Some(area))
 }
 
 // Eight float ULPs per rank. Keep values positive and away from the clear depth (1).
@@ -214,10 +220,10 @@ fn order_depth(index: usize) -> f32 {
     f32::from_bits(0x3f00_0000u32.saturating_sub((index as u32).saturating_mul(8)))
 }
 
-fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ordered: bool, depth_order: bool) -> MeshData {
+fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ordered: bool, depth_order: bool, area: Option<Bounds2>) -> MeshData {
     let mut m = MeshData {
-        lines: Vec::with_capacity(list.segment_count().saturating_mul(2 * VERTEX_SIZE)),
-        tris: Vec::with_capacity(list.tris.len().saturating_mul(VERTEX_SIZE)),
+        lines: if area.is_some() { Vec::new() } else { Vec::with_capacity(list.segment_count().saturating_mul(2 * VERTEX_SIZE)) },
+        tris: if area.is_some() { Vec::new() } else { Vec::with_capacity(list.tris.len().saturating_mul(VERTEX_SIZE)) },
         quads: Vec::new(),
         breaks: Vec::new(),
         uploaded: None,
@@ -225,7 +231,14 @@ fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ord
     };
     let mut previous_rank = 0;
     let mut previous_translucent = false;
+    let mut started = false;
     for (index, prim) in list.prims.iter().enumerate() {
+        if let Some(area) = area
+            && !matches!(prim.kind, Kind::Infinite { .. })
+            && !Bounds2::from_points(list.points(prim).iter().copied()).intersects(&area)
+        {
+            continue;
+        }
         let rank = match prim.kind {
             Kind::Tris | Kind::Mask => 0,
             Kind::Polyline if wide_width(prim.lw, lwdisplay).is_none() => 1,
@@ -235,13 +248,14 @@ fn build_mesh_in(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, ord
         // Transparency needs painter's order across pipeline kinds. Opaque runs on
         // either side must finish before/after it, even with depth testing.
         let split = if depth_order {
-            index > 0 && (translucent != previous_translucent || (translucent && rank < previous_rank))
+            started && (translucent != previous_translucent || (translucent && rank < previous_rank))
         } else {
             ordered && prim.kind != Kind::Mask && rank < previous_rank
         };
         if split {
             m.breaks.push([m.tri_vertices(), m.line_vertices(), m.quad_instances()]);
         }
+        started = true;
         previous_rank = rank;
         previous_translucent = translucent;
         let depth = if depth_order { order_depth(index) } else { 0.0 };
@@ -439,6 +453,7 @@ fn translucent(c: [u8; 4], alpha: f32) -> [u8; 4] {
 }
 pub const IDENTITY_XFORM: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
+#[derive(Clone)]
 struct Batch {
     buffer: wgpu::Buffer,
     count: u32,
@@ -839,15 +854,20 @@ impl egui_wgpu::CallbackTrait for CanvasCallback {
         let pipelines = [&res.tri_pipeline, &res.line_pipeline, &res.quad_pipeline];
         let Some(res) = res.layers.get_mut(self.layer) else { return Vec::new() };
         if res.key != Some(self.key) {
-            let pending = self.slot.lock().ok().and_then(|mut s| s.take());
-            if let Some(mut m) = pending {
+            // A tab owns its uploaded mesh. Switching back only clones GPU handles,
+            // so it does not require tessellation or another vertex upload.
+            if let Ok(mut slot) = self.slot.lock()
+                && let Some(m) = slot.as_mut()
+            {
                 if m.uploaded.is_none() {
                     m.upload_now(device);
                 }
-                if let Some(u) = m.uploaded {
-                    (res.lines, res.tris, res.quads) = (u.lines, u.tris, u.quads);
+                if let Some(u) = &m.uploaded {
+                    res.lines.clone_from(&u.lines);
+                    res.tris.clone_from(&u.tris);
+                    res.quads.clone_from(&u.quads);
                 }
-                res.breaks = m.breaks;
+                res.breaks.clone_from(&m.breaks);
                 res.bundle = if m.ordered && target.stencil.is_none() && self.stencil == Stencil::Off {
                     let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                         label: Some("viewer drawing commands"),
@@ -963,6 +983,16 @@ mod tests {
     use super::*;
     use cadcraft_doc::Handle;
     use cadcraft_render::DPrim;
+
+    #[test]
+    fn view_mesh_omits_distant_shapes_but_retains_infinite_lines() {
+        let drawing = list();
+        let area = Bounds2::new(Vec2::new(-1., -1.), Vec2::new(2., 2.));
+        let mesh = build_view_mesh(&drawing, Vec2::ZERO, Rgb(0, 0, 0), area);
+        assert_eq!(mesh.line_vertices(), 0);
+        assert_eq!(mesh.tri_vertices(), 3);
+        assert_eq!(mesh.quad_instances(), 1);
+    }
 
     #[test]
     fn opaque_depth_batches_preserve_order_without_splitting_at_each_kind() {

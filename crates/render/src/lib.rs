@@ -488,9 +488,7 @@ pub fn viewer_extents(d: &Drawing, space: &Space) -> Bounds2 {
         let entities: Vec<_> = store.iter().collect();
         return entities
             .par_chunks(PARALLEL_CHUNK)
-            .map(|chunk| {
-                chunk.iter().filter(|e| d.is_visible(e)).fold(Bounds2::EMPTY, |bounds, e| bounds.union(&cadcraft_doc::entity_bounds(d, e, 0)))
-            })
+            .map(|chunk| cadcraft_doc::visible_bounds(d, chunk.iter().map(|e| e.as_ref())))
             .reduce(|| Bounds2::EMPTY, |a, b| a.union(&b));
     }
     d.extents(space)
@@ -977,7 +975,7 @@ fn resolve_common(ctx: &Ctx, c: &cadcraft_doc::Common, plotting: bool) -> Resolv
     let layer = d.layer(layer_name);
     let visible =
         c.visible && layer.is_none_or(|l| l.visible() && (!plotting || l.plot)) && !ctx.frozen.iter().any(|f| f.eq_ignore_ascii_case(layer_name));
-    let layer_color = ctx.layer_color(layer_name).unwrap_or(Color::Index(7));
+    let layer_color = if ctx.vp_colors.is_empty() { layer.map(|l| l.color) } else { ctx.layer_color(layer_name) }.unwrap_or(Color::Index(7));
     let rgb = ink(c.color, layer_color, ctx.block_color);
     let lw = match c.lineweight {
         Lineweight::ByLayer => layer.map(|l| l.lineweight).unwrap_or(Lineweight::Default),
@@ -988,12 +986,14 @@ fn resolve_common(ctx: &Ctx, c: &cadcraft_doc::Common, plotting: bool) -> Resolv
         Lineweight::Mm100(v) => f32::from(v) / 100.0,
         _ => default_lineweight(d),
     };
-    let lt_name = match c.linetype.to_ascii_lowercase().as_str() {
-        "bylayer" => layer.map(|l| l.linetype.clone()).unwrap_or_else(|| "Continuous".into()),
-        "byblock" => ctx.block_ltype.clone(),
-        _ => c.linetype.clone(),
+    let lt_name = if c.linetype.eq_ignore_ascii_case("bylayer") {
+        layer.map_or("Continuous", |l| l.linetype.as_str())
+    } else if c.linetype.eq_ignore_ascii_case("byblock") {
+        &ctx.block_ltype
+    } else {
+        &c.linetype
     };
-    let lt = d.linetype(&lt_name).filter(|l| !l.pattern.is_empty()).cloned();
+    let lt = d.linetype(lt_name).filter(|l| !l.pattern.is_empty()).cloned();
     let scale = d.header.f64("LTSCALE", 1.0) * c.ltscale * ctx.lt_factor;
     (rgb, lw_mm, lt, scale, visible, layer.map_or(0, |l| l.transparency))
 }
@@ -1406,7 +1406,8 @@ fn dimension(b: &mut Builder, ctx: &Ctx, e: &Entity, dm: &cadcraft_doc::Dimensio
     let g = dimension_in(d, dm);
     // DIMCLRD / DIMCLRE / DIMCLRT: ByBlock = the dimension's own colour.
     let layer_name = if e.common.layer == "0" { ctx.block_layer.as_deref().unwrap_or("0") } else { e.common.layer.as_str() };
-    let layer_color = ctx.layer_color(layer_name).unwrap_or(Color::Index(7));
+    let layer = d.layer(layer_name);
+    let layer_color = if ctx.vp_colors.is_empty() { layer.map(|l| l.color) } else { ctx.layer_color(layer_name) }.unwrap_or(Color::Index(7));
     let own = match e.common.color {
         Color::ByLayer => layer_color,
         Color::ByBlock => ctx.block_color,
@@ -1415,7 +1416,6 @@ fn dimension(b: &mut Builder, ctx: &Ctx, e: &Entity, dm: &cadcraft_doc::Dimensio
     let dim_rgb = ink(style.dim_line_color, layer_color, own);
     let ext_rgb = ink(style.ext_line_color, layer_color, own);
     let txt_rgb = ink(style.text_color, layer_color, own);
-    let layer = d.layer(layer_name);
     let weight = |v: i16| -> f32 {
         if !b.opts.lineweights {
             return 0.0;

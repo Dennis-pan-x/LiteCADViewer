@@ -34,7 +34,7 @@ pub struct Meta {
 pub enum Event {
     Loaded(u64, Meta, f64),
     Changed(u64, Bounds2, bool),
-    Image(u64, View, Vec<u8>, f64),
+    Image(u64, View, bool, egui::ColorImage, f64),
     Mesh(u64, Box<crate::gpu_view::Frame>, f64),
     Saved(u64, PathBuf),
     Error(u64, String),
@@ -103,7 +103,8 @@ pub fn spawn(ctx: egui::Context, device: Option<egui_wgpu::wgpu::Device>) -> (Se
                             }
                             Job::Render(id, view, dark) => {
                                 let pixels = d.render(view, dark)?;
-                                Ok(Event::Image(id, view, pixels, start.elapsed().as_secs_f64() * 1000.0))
+                                let image = egui::ColorImage::from_rgba_premultiplied([view.width as usize, view.height as usize], &pixels);
+                                Ok(Event::Image(id, view, dark, image, start.elapsed().as_secs_f64() * 1000.0))
                             }
                             Job::Mesh(id, view, dark) => {
                                 let frame = crate::gpu_view::build(d, view, dark, device.as_ref())?;

@@ -1,4 +1,4 @@
-param([string]$Version = '0.1.5')
+param([string]$Version = '0.1.8')
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $repoRoot

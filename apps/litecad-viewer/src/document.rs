@@ -1,6 +1,6 @@
 use cadcraft_color::Rgb;
 use cadcraft_doc::{Drawing, EntityKind, Space};
-use cadcraft_render::raster::{RasterOptions, View};
+use cadcraft_render::raster::View;
 use cadcraft_render::{DisplayList, Options};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -50,14 +50,15 @@ impl Document {
             return Err("Not a regular file, or larger than the 256 MiB opening limit.".into());
         }
         use std::io::Read;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
         file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err("File grew beyond the opening limit.".into());
         }
         let read_ms = read_start.elapsed().as_secs_f64() * 1000.0;
         let parse_start = std::time::Instant::now();
-        let drawing = cadcraft_io::read(&bytes, &path.to_string_lossy()).map_err(|e| e.to_string())?;
+        let drawing = cadcraft_io::read_for_viewer(&bytes, &path.to_string_lossy()).map_err(|e| e.to_string())?;
+        drop(bytes);
         let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
         if cancel.load(Ordering::Relaxed) {
             return Err("Superseded request.".into());
@@ -109,7 +110,15 @@ impl Document {
         let list = cadcraft_render::build(
             &self.drawing,
             &self.space,
-            &Options { tolerance: self.tolerance, transparency: true, cancel: Some(self.cancel.clone()), ..Default::default() },
+            &Options {
+                tolerance: self.tolerance,
+                // Only simplify patterns finer than a screen pixel. Deep zoom
+                // reduces this threshold with the curve chord tolerance.
+                min_dash: self.tolerance * 2.0,
+                transparency: true,
+                cancel: Some(self.cancel.clone()),
+                ..Default::default()
+            },
         );
         if self.cancel.load(Ordering::Relaxed) {
             return Err("Superseded request.".into());
@@ -165,13 +174,13 @@ impl Document {
         self.refine_for_view(view)?;
         let color = if self.space.is_paper() || !dark { crate::theme::PAPER } else { crate::theme::CANVAS };
         let background = Rgb(color.r(), color.g(), color.b());
-        let image = cadcraft_render::raster::render(&self.list, &view, &RasterOptions { background, ..Default::default() })
-            .ok_or("Could not allocate the drawing image.")?;
+        let image = cadcraft_render::raster::render_viewer(&self.list, &view, background, &self.cancel)
+            .ok_or_else(|| if self.cancel.load(Ordering::Relaxed) { "Superseded request." } else { "Could not allocate the drawing image." })?;
         if self.cancel.load(Ordering::Relaxed) {
             return Err("Superseded request.".into());
         }
         // tiny-skia uses premultiplied RGBA; egui's matching upload path preserves edges.
-        Ok(image.data().to_vec())
+        Ok(image.take())
     }
     pub fn export_pdf(&self, output: &Path) -> Result<(), String> {
         if output.extension().and_then(|s| s.to_str()).is_none_or(|s| !s.eq_ignore_ascii_case("pdf")) {

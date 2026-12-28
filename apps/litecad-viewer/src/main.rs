@@ -6,6 +6,9 @@ mod diagnostics;
 mod document;
 mod gpu_view;
 mod icons;
+#[cfg(windows)]
+mod instance;
+mod tabs;
 mod theme;
 mod worker;
 
@@ -22,7 +25,7 @@ use std::{
 };
 use worker::{Event, Job, Task};
 
-struct Viewer {
+struct DrawingTab {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     jobs: Sender<Task>,
     events: Receiver<Event>,
@@ -34,11 +37,13 @@ struct Viewer {
     layout: String,
     texture: Option<egui::TextureHandle>,
     image_view: Option<View>,
+    moving_until: Option<Instant>,
     desired: Option<View>,
     inflight: bool,
     source: Option<PathBuf>,
     status: String,
     notes: Vec<String>,
+    queued: bool,
     loading: bool,
     loaded: bool,
     dark: bool,
@@ -51,54 +56,19 @@ struct Viewer {
     distance: Option<f64>,
     last_size: [u32; 2],
     density: f32,
-    capture: Option<PathBuf>,
-    capture_sent: bool,
-    capture_since: Instant,
-    app_mark: Option<egui::TextureHandle>,
     use_gpu: bool,
     gpu_available: bool,
-    adapter: String,
-    gpu_faults: std::sync::Arc<gpu::GpuFaults>,
     gpu_slot: gpu::MeshSlot,
     gpu_cache: Option<gpu_view::Cache>,
     gpu_key: u64,
     diagnostics: diagnostics::Diagnostics,
 }
 
-impl Viewer {
-    fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>, capture: Option<PathBuf>, cpu: bool, benchmark: bool, started: Instant) -> Self {
-        let mut fonts = egui::FontDefinitions::default();
-        #[cfg(windows)]
-        for path in ["C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msjh.ttc", "C:/Windows/Fonts/simhei.ttf"] {
-            if let Ok(bytes) = std::fs::read(path) {
-                fonts.font_data.insert("viewer-cjk".into(), egui::FontData::from_owned(bytes).into());
-                fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "viewer-cjk".into());
-                break;
-            }
-        }
-        cc.egui_ctx.set_fonts(fonts);
-        theme::apply(&cc.egui_ctx);
-        let app_mark = theme::app_icon().map(|icon| {
-            cc.egui_ctx.load_texture(
-                "cadcraft-app-icon",
-                egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba),
-                egui::TextureOptions::LINEAR,
-            )
-        });
-        let gpu_faults = std::sync::Arc::new(gpu::GpuFaults::default());
-        let mut adapter = "Unavailable".to_owned();
-        let device = cc.wgpu_render_state.as_ref().and_then(|rs| {
-            let info = rs.adapter.get_info();
-            adapter = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
-            if cpu || info.device_type == egui_wgpu::wgpu::DeviceType::Cpu {
-                return None;
-            }
-            let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu::install_with_depth_order(rs, &gpu_faults, 4)));
-            (installed.is_ok() && gpu_faults.take().is_none()).then(|| rs.device.clone())
-        });
+impl DrawingTab {
+    fn new(ctx: &egui::Context, device: Option<egui_wgpu::wgpu::Device>, started: Instant, benchmark: bool) -> Self {
         let gpu_available = device.is_some();
-        let (jobs, events, cancel) = worker::spawn(cc.egui_ctx.clone(), device);
-        let mut app = Self {
+        let (jobs, events, cancel) = worker::spawn(ctx.clone(), device);
+        Self {
             jobs,
             events,
             cancel,
@@ -110,11 +80,13 @@ impl Viewer {
             layout: String::new(),
             texture: None,
             image_view: None,
+            moving_until: None,
             desired: None,
             inflight: false,
             source: None,
             status: "Ready".into(),
             notes: vec![],
+            queued: false,
             loading: false,
             loaded: false,
             dark: true,
@@ -127,23 +99,13 @@ impl Viewer {
             distance: None,
             last_size: [0, 0],
             density: 1.0,
-            capture,
-            capture_sent: false,
-            capture_since: Instant::now(),
-            app_mark,
             use_gpu: gpu_available,
             gpu_available,
-            adapter,
-            gpu_faults,
             gpu_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             gpu_cache: None,
             gpu_key: 0,
             diagnostics: diagnostics::Diagnostics::new(started, benchmark),
-        };
-        if let Some(path) = path {
-            app.open(path);
         }
-        app
     }
     fn send(&mut self, job: Job) {
         match &job {
@@ -162,29 +124,19 @@ impl Viewer {
             self.inflight = false;
         }
     }
-    fn open(&mut self, path: PathBuf) {
-        self.diagnostics.opening();
-        self.gpu_cache = None;
-        self.generation = self.generation.wrapping_add(1);
-        self.loading = true;
-        self.loaded = false;
-        self.texture = None;
-        self.image_view = None;
-        self.inflight = false;
-        self.desired = None;
-        self.notes.clear();
-        self.layers.clear();
-        self.layouts.clear();
-        self.layout.clear();
-        self.point = None;
-        self.distance = None;
-        self.status = "Opening drawing…".into();
-        self.source = Some(path.clone());
-        self.send(Job::Open(self.generation, path));
+    fn queue_open(&mut self, path: PathBuf) {
+        self.source = Some(path);
+        self.queued = true;
+        self.status = "Waiting to open…".into();
     }
-    fn pick_open(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("CAD drawings", &["dwg", "dxf", "dwt"]).pick_file() {
-            self.open(p);
+    fn begin_open(&mut self) {
+        self.queued = false;
+        if let Some(path) = self.source.clone() {
+            self.diagnostics.opening();
+            self.generation = self.generation.wrapping_add(1);
+            self.loading = true;
+            self.status = "Opening drawing…".into();
+            self.send(Job::Open(self.generation, path));
         }
     }
     fn drain(&mut self, ctx: &egui::Context) {
@@ -203,14 +155,9 @@ impl Viewer {
                     self.fit = true;
                     self.dirty = true;
                     self.status = format!("Read only · {} objects · {:.0} ms", m.entities, ms);
-                    if let Some(p) = &self.source {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                            "{} — LiteCADViewer",
-                            p.file_name().unwrap_or_default().to_string_lossy()
-                        )));
-                    }
                 }
                 Event::Changed(id, b, refit) if id == self.generation => {
+                    self.image_view = None;
                     self.gpu_cache = None;
                     self.bounds = b;
                     self.dirty = true;
@@ -218,17 +165,22 @@ impl Viewer {
                         self.fit = true;
                         self.loading = false;
                         self.texture = None;
-                        self.image_view = None;
                         self.point = None;
                         self.distance = None;
                     }
                 }
-                Event::Image(id, v, pixels, ms) if id == self.generation => {
-                    let colors = pixels.as_chunks::<4>().0.iter().map(|p| Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])).collect();
-                    let image = egui::ColorImage::new([v.width as usize, v.height as usize], colors);
-                    self.texture = Some(ctx.load_texture("drawing", image, egui::TextureOptions::LINEAR));
-                    self.image_view = Some(v);
+                Event::Image(id, v, dark, image, ms) if id == self.generation => {
                     self.inflight = false;
+                    if self.dark != dark {
+                        self.dirty = true;
+                        continue;
+                    }
+                    if let Some(texture) = &mut self.texture {
+                        texture.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.texture = Some(ctx.load_texture("drawing", image, egui::TextureOptions::LINEAR));
+                    }
+                    self.image_view = Some(v);
                     self.status = format!("Read only · {:.0} ms render", ms);
                 }
                 Event::Mesh(id, frame, ms) if id == self.generation => {
@@ -240,7 +192,9 @@ impl Viewer {
                             *slot = Some(frame.data);
                         }
                         self.gpu_cache = Some(frame.cache);
-                        self.gpu_key = self.gpu_key.wrapping_add(1);
+                        // The renderer shares one drawing layer across tabs.
+                        static NEXT_MESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                        self.gpu_key = NEXT_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.diagnostics.mesh_prepare_ms += ms;
                         self.status = format!("Read only · GPU · {:.0} ms", ms);
                     }
@@ -260,57 +214,37 @@ impl Viewer {
             }
         }
     }
-    fn save_capture(&mut self, ctx: &egui::Context) {
-        let events = ctx.input(|i| i.raw.events.clone());
-        for e in events {
-            if let egui::Event::Screenshot { image, .. } = e
-                && let Some(path) = self.capture.take()
+    fn schedule_view(&mut self, ctx: &egui::Context, view: View) {
+        self.dirty = false;
+        if self.use_gpu {
+            if self.gpu_cache.as_ref().is_some_and(|cache| cache.serves(view, self.dark)) {
+                return;
+            }
+            self.inflight = true;
+            self.send(Job::Mesh(self.generation, view, self.dark));
+            return;
+        }
+        if let Some(old) = self.image_view {
+            let covered = old.world_bounds().contains_box(&view.world_bounds());
+            if covered && old.scale == view.scale {
+                return;
+            }
+            // Transform the cached image immediately. Coalesce wheel events but
+            // refresh during long gestures if the image no longer covers the view.
+            if covered
+                && view.scale < old.scale * 1.8
+                && let Some(wait) = self.moving_until.and_then(|end| end.checked_duration_since(Instant::now()))
             {
-                let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
-                if let Err(e) = save_png(&path, &bytes, image.width() as u32, image.height() as u32) {
-                    self.status = e.to_string();
-                }
-                match serde_json::to_vec_pretty(&self.diagnostics.report(self.use_gpu, &self.adapter)) {
-                    Ok(bytes) => {
-                        if let Err(e) = document::write_new(&path.with_extension("json"), &bytes) {
-                            self.status = e;
-                        }
-                    }
-                    Err(e) => self.status = e.to_string(),
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.dirty = true;
+                ctx.request_repaint_after(wait);
+                return;
             }
         }
-        let ready = if self.use_gpu { self.gpu_cache.is_some() && self.diagnostics.gpu_frames > 0 } else { self.texture.is_some() };
-        if self.capture.is_some() && ready && !self.inflight && !self.dirty && !self.capture_sent && self.diagnostics.finished() {
-            self.capture_sent = true;
-            self.capture_since = Instant::now();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-        }
-        if self.capture.is_some() && self.capture_since.elapsed() > Duration::from_secs(if self.capture_sent { 15 } else { 90 }) {
-            if let Some(p) = self.capture.take() {
-                let _ = document::write_new(&p.with_extension("error.txt"), b"Capture did not complete; opening failed or no frame was presented.");
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        self.inflight = true;
+        self.send(Job::Render(self.generation, camera::padded_view(view), self.dark));
     }
-}
 
-impl eframe::App for Viewer {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain(ctx);
-        if let Some(fault) = self.gpu_faults.take() {
-            self.use_gpu = false;
-            self.gpu_available = false;
-            self.gpu_cache = None;
-            self.inflight = false;
-            self.dirty = true;
-            self.notes.push(format!("GPU drawing disabled; using CPU raster: {}", fault.message));
-            if self.loaded {
-                self.loading = true;
-                self.send(Job::Space(self.generation, self.layout.clone()));
-            }
-        }
+    fn active_input(&mut self, ctx: &egui::Context) {
         let ready = self.loaded
             && !self.loading
             && !self.inflight
@@ -319,16 +253,6 @@ impl eframe::App for Viewer {
         if ready && self.diagnostics.ready(&mut self.camera) {
             self.dirty = true;
         }
-        self.save_capture(ctx);
-        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
-            let p = f.path();
-            if !p.as_os_str().is_empty() {
-                self.open(p.to_path_buf());
-            }
-        }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
-            self.pick_open();
-        }
         if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
             self.fit = true;
         }
@@ -336,74 +260,16 @@ impl eframe::App for Viewer {
             self.measuring = false;
             self.point = None;
         }
-        if self.capture.is_some() && self.diagnostics.benchmark && !self.capture_sent {
-            ctx.request_repaint();
-        } else if self.loading || self.inflight || self.capture.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(40));
-        }
     }
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("toolbar").frame(egui::Frame::new().fill(theme::CHROME).inner_margin(8.0)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(mark) = &self.app_mark {
-                    ui.image((mark.id(), egui::vec2(26.0, 26.0)));
-                }
-                ui.strong("LiteCADViewer");
-                ui.separator();
-                if icons::button(ui, Icon::Open, "Open", false, true).on_hover_text("Ctrl+O / DWG, DXF, DWT").clicked() {
-                    self.pick_open();
-                }
-                if icons::button(ui, Icon::Fit, "Fit", false, self.loaded).on_hover_text("Home / Double click").clicked() {
-                    self.fit = true;
-                }
-                if icons::button(ui, Icon::Layers, "Layers", self.show_layers, true).clicked() {
-                    self.show_layers = !self.show_layers;
-                }
-                if icons::button(ui, Icon::Measure, "Measure", self.measuring, self.loaded).clicked() {
-                    self.measuring = !self.measuring;
-                    self.point = None;
-                }
-                if icons::button(ui, Icon::Sun, "Dark / light", !self.dark, true).clicked() {
-                    self.dark = !self.dark;
-                    self.dirty = true;
-                }
-                if icons::button(ui, Icon::Export, "Export PDF", false, self.loaded && !self.loading).clicked()
-                    && let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("drawing.pdf").save_file()
-                {
-                    self.send(Job::Pdf(self.generation, p));
-                }
-                if ui
-                    .add_enabled(self.gpu_available && !self.inflight && !self.loading, egui::Checkbox::new(&mut self.use_gpu, "GPU"))
-                    .on_hover_text(&self.adapter)
-                    .changed()
-                {
-                    self.gpu_cache = None;
-                    self.desired = None;
-                    self.dirty = true;
-                }
-            });
-            ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                let title = self
-                    .source
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Drop a DWG / DXF drawing to begin".into());
-                let path = self.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                ui.add(egui::Label::new(egui::RichText::new(title).small().color(theme::TEXT_DIM)).truncate()).on_hover_text(path);
-                ui.separator();
-                ui.small("Read-only preview");
-            });
-        });
+    fn draw(&mut self, ui: &mut egui::Ui, adapter: &str) {
         egui::Panel::bottom("status").frame(egui::Frame::new().fill(theme::CHROME).inner_margin(6.0)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if self.loading {
+                if self.loading || self.queued {
                     ui.spinner();
                 }
                 ui.small(&self.status);
                 ui.separator();
-                ui.small(if self.use_gpu { "GPU" } else { "CPU" }).on_hover_text(&self.adapter);
+                ui.small(if self.use_gpu { "GPU" } else { "CPU" }).on_hover_text(adapter);
                 ui.separator();
                 ui.small("Wheel zoom · Drag to pan · Double-click to fit");
                 if let Some(d) = self.distance {
@@ -427,26 +293,15 @@ impl eframe::App for Viewer {
                 self.send(Job::Space(self.generation, self.layout.clone()));
             }
         }
-        egui::Panel::top("notice").frame(egui::Frame::new().fill(theme::CHROME_DARK).inner_margin(6.0)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(theme::WARN, "2D preview · Source unchanged · Verify SHX, custom objects and 3D in another viewer");
-            });
-            if !self.notes.is_empty() {
-                egui::CollapsingHeader::new(format!("Read notes ({})", self.notes.len())).default_open(true).show(ui, |ui| {
-                    for n in &self.notes {
-                        ui.label(n);
-                    }
-                });
-            }
-        });
         if self.show_layers {
             egui::Panel::right("layers").default_size(230.0).resizable(true).show(ui, |ui| {
                 ui.heading("Layers");
                 ui.text_edit_singleline(&mut self.layer_filter);
                 let mut changed = vec![];
+                let filter = self.layer_filter.to_lowercase();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (name, on) in &mut self.layers {
-                        if name.to_lowercase().contains(&self.layer_filter.to_lowercase()) && ui.checkbox(on, name.as_str()).changed() {
+                        if (filter.is_empty() || name.to_lowercase().contains(&filter)) && ui.checkbox(on, name.as_str()).changed() {
                             changed.push((name.clone(), *on));
                         }
                     }
@@ -481,21 +336,25 @@ impl eframe::App for Viewer {
                 self.last_size = size;
                 self.dirty = true;
             }
-            if response.double_clicked() {
+            if response.double_clicked() && !self.diagnostics.benchmark {
                 self.fit = true;
             }
             if self.loaded && !self.loading {
-                if response.dragged() && !self.measuring {
+                if response.dragged() && !self.measuring && !self.diagnostics.benchmark {
                     let delta = ui.input(|i| i.pointer.delta());
                     self.camera.pan(f64::from(delta.x * ppp), f64::from(delta.y * ppp));
+                    if delta != ScreenVec::ZERO {
+                        self.moving_until = Some(Instant::now() + Duration::from_millis(65));
+                    }
                     self.dirty = true;
                 }
-                if response.hovered() {
+                if response.hovered() && !self.diagnostics.benchmark {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll != 0.0
                         && let Some(p) = response.hover_pos()
                     {
                         let offset = (p - rect.center()) * ppp;
+                        self.moving_until = Some(Instant::now() + Duration::from_millis(65));
                         self.camera.zoom((f64::from(scroll) * 0.003).exp().clamp(0.5, 2.0), f64::from(offset.x), f64::from(offset.y));
                         self.dirty = true;
                     }
@@ -519,17 +378,8 @@ impl eframe::App for Viewer {
                     self.desired = Some(view);
                     self.dirty = true;
                 }
-                // Cached GPU geometry only needs a new view uniform while navigating.
                 if self.dirty && !self.inflight {
-                    self.dirty = false;
-                    if !self.use_gpu || self.gpu_cache.as_ref().is_none_or(|cache| !cache.serves(view, self.dark)) {
-                        self.inflight = true;
-                        self.send(if self.use_gpu {
-                            Job::Mesh(self.generation, view, self.dark)
-                        } else {
-                            Job::Render(self.generation, view, self.dark)
-                        });
-                    }
+                    self.schedule_view(ui.ctx(), view);
                 }
                 if self.use_gpu
                     && let Some(cache) = &self.gpu_cache
@@ -575,7 +425,7 @@ impl eframe::App for Viewer {
                         );
                     ui.painter().circle_stroke(p, 5.0, (2.0, Color32::from_rgb(255, 185, 65)));
                 }
-            } else if !self.loading {
+            } else if !self.loading && !self.queued {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -585,6 +435,214 @@ impl eframe::App for Viewer {
                 );
             }
         });
+    }
+}
+
+impl Drop for DrawingTab {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct Viewer {
+    tabs: Vec<DrawingTab>,
+    active: usize,
+    reveal: bool,
+    strip_width: f32,
+    device: Option<egui_wgpu::wgpu::Device>,
+    shared_memory: bool,
+    app_mark: Option<egui::TextureHandle>,
+    adapter: String,
+    gpu_faults: std::sync::Arc<gpu::GpuFaults>,
+    capture: Option<PathBuf>,
+    capture_sent: bool,
+    capture_since: Instant,
+    #[cfg(windows)]
+    incoming: Option<instance::Inbox>,
+}
+
+impl Viewer {
+    fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>, capture: Option<PathBuf>, cpu: bool, benchmark: bool, started: Instant) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        #[cfg(windows)]
+        for path in ["C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msjh.ttc", "C:/Windows/Fonts/simhei.ttf"] {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts.font_data.insert("viewer-cjk".into(), egui::FontData::from_owned(bytes).into());
+                fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "viewer-cjk".into());
+                break;
+            }
+        }
+        cc.egui_ctx.set_fonts(fonts);
+        theme::apply(&cc.egui_ctx);
+        let app_mark = theme::app_icon().map(|icon| {
+            cc.egui_ctx.load_texture(
+                "cadcraft-app-icon",
+                egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let gpu_faults = std::sync::Arc::new(gpu::GpuFaults::default());
+        let mut adapter = "Unavailable".to_owned();
+        let device = cc.wgpu_render_state.as_ref().and_then(|rs| {
+            let info = rs.adapter.get_info();
+            adapter = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
+            if cpu || info.device_type == egui_wgpu::wgpu::DeviceType::Cpu {
+                return None;
+            }
+            let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu::install_with_depth_order(rs, &gpu_faults, 4)));
+            (installed.is_ok() && gpu_faults.take().is_none()).then(|| rs.device.clone())
+        });
+
+        let shared_memory =
+            cpu || cc.wgpu_render_state.as_ref().is_none_or(|rs| rs.adapter.get_info().device_type != egui_wgpu::wgpu::DeviceType::DiscreteGpu);
+        let first = DrawingTab::new(&cc.egui_ctx, device.clone(), started, benchmark);
+        let mut app = Self {
+            tabs: vec![first],
+            active: 0,
+            reveal: true,
+            strip_width: 0.0,
+            device,
+            shared_memory,
+            app_mark,
+            adapter,
+            gpu_faults,
+            capture,
+            capture_sent: false,
+            capture_since: Instant::now(),
+            #[cfg(windows)]
+            incoming: None,
+        };
+        app.open_paths(&cc.egui_ctx, paths);
+        app
+    }
+    fn save_capture(&mut self, ctx: &egui::Context) {
+        let tab = &mut self.tabs[self.active];
+        let events = ctx.input(|i| i.raw.events.clone());
+        for e in events {
+            if let egui::Event::Screenshot { image, .. } = e
+                && let Some(path) = self.capture.take()
+            {
+                let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if let Err(e) = save_png(&path, &bytes, image.width() as u32, image.height() as u32) {
+                    tab.status = e.to_string();
+                }
+                match serde_json::to_vec_pretty(&tab.diagnostics.report(tab.use_gpu, &self.adapter)) {
+                    Ok(bytes) => {
+                        if let Err(e) = document::write_new(&path.with_extension("json"), &bytes) {
+                            tab.status = e;
+                        }
+                    }
+                    Err(e) => tab.status = e.to_string(),
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        let ready = if tab.use_gpu { tab.gpu_cache.is_some() && tab.diagnostics.gpu_frames > 0 } else { tab.texture.is_some() };
+        if self.capture.is_some() && ready && !tab.inflight && !tab.dirty && !self.capture_sent && tab.diagnostics.finished() {
+            self.capture_sent = true;
+            self.capture_since = Instant::now();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        if self.capture.is_some() && self.capture_since.elapsed() > Duration::from_secs(if self.capture_sent { 15 } else { 90 }) {
+            if let Some(p) = self.capture.take() {
+                let _ = document::write_new(&p.with_extension("error.txt"), b"Capture did not complete; opening failed or no frame was presented.");
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for Viewer {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if let Some(inbox) = &self.incoming {
+            let paths = inbox.receive();
+            if !paths.is_empty() {
+                self.open_paths(ctx, paths);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        for tab in &mut self.tabs {
+            tab.drain(ctx);
+        }
+        if let Some(fault) = self.gpu_faults.take() {
+            self.device = None;
+            for tab in &mut self.tabs {
+                tab.gpu_available = false;
+                tab.use_gpu = false;
+                tab.gpu_cache = None;
+                if let Ok(mut slot) = tab.gpu_slot.lock() {
+                    *slot = None;
+                }
+                tab.dirty = true;
+                tab.notes.push(format!("GPU drawing disabled; using CPU raster: {}", fault.message));
+            }
+        }
+        let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        self.open_paths(ctx, dropped);
+        self.shortcuts(ctx);
+        self.start_pending();
+        let tab = &mut self.tabs[self.active];
+        tab.active_input(ctx);
+        if self.capture.is_some() && tab.diagnostics.benchmark && !self.capture_sent {
+            ctx.request_repaint();
+        } else if tab.loading || tab.queued || tab.inflight || self.capture.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+        self.save_capture(ctx);
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("toolbar").frame(egui::Frame::new().fill(theme::CHROME).inner_margin(8.0)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(mark) = &self.app_mark {
+                    ui.image((mark.id(), egui::vec2(26.0, 26.0)));
+                }
+                ui.strong("LiteCADViewer");
+                ui.separator();
+                if icons::button(ui, Icon::Open, "Open", false, true).on_hover_text("Ctrl+O / DWG, DXF, DWT").clicked() {
+                    self.pick_open(ui.ctx());
+                }
+                let tab = &mut self.tabs[self.active];
+                if icons::button(ui, Icon::Fit, "Fit", false, tab.loaded).on_hover_text("Home / Double click").clicked() {
+                    tab.fit = true;
+                }
+                if icons::button(ui, Icon::Layers, "Layers", tab.show_layers, true).clicked() {
+                    tab.show_layers = !tab.show_layers;
+                }
+                if icons::button(ui, Icon::Measure, "Measure", tab.measuring, tab.loaded).clicked() {
+                    tab.measuring = !tab.measuring;
+                    tab.point = None;
+                }
+                if icons::button(ui, Icon::Sun, "Dark / light", !tab.dark, true).clicked() {
+                    tab.dark = !tab.dark;
+                    tab.image_view = None;
+                    tab.dirty = true;
+                }
+                if icons::button(ui, Icon::Export, "Export PDF", false, tab.loaded && !tab.loading).clicked()
+                    && let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("drawing.pdf").save_file()
+                {
+                    tab.send(Job::Pdf(tab.generation, p));
+                }
+                if ui
+                    .add_enabled(tab.gpu_available && !tab.inflight && !tab.loading, egui::Checkbox::new(&mut tab.use_gpu, "GPU"))
+                    .on_hover_text(&self.adapter)
+                    .changed()
+                {
+                    tab.gpu_cache = None;
+                    if let Ok(mut slot) = tab.gpu_slot.lock() {
+                        *slot = None;
+                    }
+                    tab.image_view = None;
+                    tab.texture = None;
+                    tab.desired = None;
+                    tab.dirty = true;
+                }
+            });
+            ui.add_space(3.0);
+            self.tab_bar(ui);
+        });
+        self.tabs[self.active].draw(ui, &self.adapter);
     }
 }
 
@@ -629,9 +687,11 @@ fn probe(path: PathBuf, output: PathBuf) -> Result<(), String> {
 fn main() -> eframe::Result {
     let started = Instant::now();
     let mut args = std::env::args().skip(1);
-    let mut path = None;
+    let mut paths = Vec::new();
     let mut capture = None;
     let mut cpu = false;
+    #[cfg(windows)]
+    let mut software = false;
     let mut benchmark = false;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -648,6 +708,11 @@ fn main() -> eframe::Result {
             }
             "--capture" => capture = args.next().map(PathBuf::from),
             "--cpu" => cpu = true,
+            #[cfg(windows)]
+            "--software" => {
+                software = true;
+                cpu = true;
+            }
             "--benchmark" => benchmark = true,
             "--lang" => {
                 // Accept legacy shortcuts; this edition always uses English.
@@ -657,12 +722,21 @@ fn main() -> eframe::Result {
                 println!("LiteCADViewer {} (read-only)", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            _ => path = Some(PathBuf::from(a)),
+            _ => paths.push(PathBuf::from(a)),
         }
     }
+    #[cfg(windows)]
+    let instance = if capture.is_none() && !benchmark && !cpu {
+        match instance::start(&paths) {
+            instance::Start::Forwarded => return Ok(()),
+            instance::Start::Local(owner) => owner,
+        }
+    } else {
+        None
+    };
     let mut options = eframe::NativeOptions {
-        multisampling: 4,
-        depth_buffer: 32,
+        multisampling: if cpu { 1 } else { 4 },
+        depth_buffer: if cpu { 0 } else { 32 },
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_min_inner_size([760.0, 500.0]).with_drag_and_drop(true),
         ..Default::default()
     };
@@ -673,6 +747,26 @@ fn main() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
         create.instance_descriptor.backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
         create.instance_descriptor.backend_options.dx12.shader_compiler = eframe::wgpu::Dx12Compiler::Fxc;
+        if software {
+            create.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+                adapters
+                    .iter()
+                    .find(|adapter| {
+                        adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu && surface.is_none_or(|s| adapter.is_surface_supported(s))
+                    })
+                    .cloned()
+                    .ok_or_else(|| "Windows software rendering is unavailable.".into())
+            }));
+        }
     }
-    eframe::run_native("LiteCADViewer", options, Box::new(move |cc| Ok(Box::new(Viewer::new(cc, path, capture, cpu, benchmark, started)))))
+    eframe::run_native(
+        "LiteCADViewer",
+        options,
+        Box::new(move |cc| {
+            let app = Viewer::new(cc, paths, capture, cpu, benchmark, started);
+            #[cfg(windows)]
+            let app = Viewer { incoming: instance.map(|owner| owner.listen(cc.egui_ctx.clone())), ..app };
+            Ok(Box::new(app))
+        }),
+    )
 }

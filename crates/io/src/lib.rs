@@ -60,16 +60,26 @@ fn ext(name: &str) -> String {
 /// Read a drawing; the format comes from the content (DXF ASCII/binary, DWG) or the name
 /// (SVG and gzip-compressed SVGZ).
 pub fn read(bytes: &[u8], name: &str) -> Result<Drawing> {
+    read_with(bytes, name, dxf_read::read)
+}
+
+/// Load the drawing for display and PDF export without building the save-only
+/// handle remapping tables used for round-tripping foreign DXF records.
+pub fn read_for_viewer(bytes: &[u8], name: &str) -> Result<Drawing> {
+    read_with(bytes, name, |data| dxf_read::read_with(data, false))
+}
+
+fn read_with(bytes: &[u8], name: &str, decode: fn(&[u8]) -> Result<Drawing>) -> Result<Drawing> {
     if cadcraft_dwg::is_dwg(bytes) {
         let (dxf, notes) = cadcraft_dwg::dwg_to_dxf_noted(bytes, cadcraft_dwg::Limits::DEFAULT).map_err(IoError::Format)?;
-        let mut d = dxf_read::read(&dxf).map_err(|e| IoError::Format(format!("{e} (in the DXF converted from this DWG)")))?;
+        let mut d = decode(&dxf).map_err(|e| IoError::Format(format!("{e} (in the DXF converted from this DWG)")))?;
         d.read_notes = notes;
         return Ok(d);
     }
     match ext(name).as_str() {
         "svg" | "svgz" => svg_read::read(bytes),
-        "dxf" | "" => dxf_read::read(bytes),
-        e if bytes.len() > 4 => dxf_read::read(bytes).map_err(|_| IoError::Unsupported(e.to_string())),
+        "dxf" | "" => decode(bytes),
+        e if bytes.len() > 4 => decode(bytes).map_err(|_| IoError::Unsupported(e.to_string())),
         e => Err(IoError::Unsupported(e.to_string())),
     }
 }

@@ -1648,6 +1648,10 @@ fn ltype_pattern(tags: &[Tag], styles: &HashMap<String, String>) -> Vec<DashElem
 
 /// Read a DXF file into a drawing.
 pub fn read(bytes: &[u8]) -> Result<Drawing> {
+    read_with(bytes, true)
+}
+
+pub(super) fn read_with(bytes: &[u8], preserve_foreign: bool) -> Result<Drawing> {
     let tags = cadcraft_dxf::parse(bytes).map_err(|e| IoError::Format(e.to_string()))?;
     let secs = section_refs(&tags);
     if secs.is_empty() {
@@ -1829,7 +1833,11 @@ pub fn read(bytes: &[u8]) -> Result<Drawing> {
     if d.layer("0").is_none() {
         d.layers.insert(0, Layer::default());
     }
-    crate::dxf_raw::read(&secs, &mut d);
+    if preserve_foreign {
+        crate::dxf_raw::read(&secs, &mut d);
+    } else {
+        crate::dxf_raw::read_links(&secs, &mut d);
+    }
     d.skipped_records = skipped;
     Ok(d)
 }

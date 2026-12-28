@@ -324,6 +324,24 @@ fn put_xdata(d: &mut Drawing, mut xdata: HashMap<Handle, Vec<RawTag>>) {
     }
 }
 
+/// PDF exports can include entity hyperlinks even in a read-only viewer.
+pub(crate) fn read_links(secs: &[SectionRef<'_>], d: &mut Drawing) {
+    let mut links = HashMap::new();
+    for section in secs.iter().filter(|s| matches!(s.name.as_str(), "BLOCKS" | "ENTITIES")) {
+        if !section.tags.iter().any(|t| t.code == 1001 && t.str().trim().eq_ignore_ascii_case("PE_URL")) {
+            continue;
+        }
+        for (kind, tags) in cadcraft_dxf::record_refs(section.tags) {
+            if tags.iter().any(|t| t.code == 1001 && t.str().trim().eq_ignore_ascii_case("PE_URL"))
+                && let Some(id) = head(tags).handle.and_then(|s| handle(&s))
+            {
+                links.entry(id).or_insert_with(|| foreign_xdata(&kind, tags));
+            }
+        }
+    }
+    put_xdata(d, links);
+}
+
 /// Keep what `secs` holds that the reader did not model in `d.foreign`.
 pub(crate) fn read(secs: &[SectionRef<'_>], d: &mut Drawing) {
     let get = |name: &str| secs.iter().find(|s| s.name == name).map(|s| split(s.tags)).unwrap_or_default();

@@ -76,15 +76,25 @@ fn mtext_box(t: &crate::MText) -> Bounds2 {
 }
 
 pub fn entity_bounds(d: &Drawing, e: &Entity, depth: usize) -> Bounds2 {
+    bounds_cached(d, e, depth, &mut HashMap::new())
+}
+
+/// Share nested block extents within one immutable batch of top-level entities.
+pub fn visible_bounds<'a>(d: &Drawing, entities: impl Iterator<Item = &'a Entity>) -> Bounds2 {
+    let mut blocks = HashMap::new();
+    entities.filter(|e| d.is_visible(e)).fold(Bounds2::EMPTY, |bounds, e| bounds.union(&bounds_cached(d, e, 0, &mut blocks)))
+}
+
+fn bounds_cached<'a>(d: &'a Drawing, e: &Entity, depth: usize, blocks: &mut HashMap<(&'a str, usize), Bounds2>) -> Bounds2 {
     // A top-level annotative object measures as it draws at the current annotation scale.
     if depth == 0 {
         match d.anno_draw(e) {
             crate::AnnoDraw::Plain => {}
             crate::AnnoDraw::Hidden => return Bounds2::EMPTY,
-            crate::AnnoDraw::Scaled(f) => return bounds_in(d, &crate::anno_scaled(e, f), 0, &mut HashMap::new()),
+            crate::AnnoDraw::Scaled(f) => return bounds_in(d, &crate::anno_scaled(e, f), 0, blocks),
         }
     }
-    bounds_in(d, e, depth, &mut HashMap::new())
+    bounds_in(d, e, depth, blocks)
 }
 
 /// [`entity_bounds`] with the bounds of block contents (in block coordinates) already computed,

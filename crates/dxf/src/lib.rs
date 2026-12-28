@@ -282,7 +282,7 @@ fn parse_ascii_with_limit(text: &str, max_tags: usize, reserve: usize) -> Result
         if tags.len() > max_tags {
             return Err(DxfError::TooLarge { tags: tags.len(), limit: max_tags });
         }
-        if code == 0 && tags.last().is_some_and(|t| t.str() == "EOF") {
+        if code == 0 && tags.last().is_some_and(|t| matches!(&t.value, Value::Str(s) if s == "EOF")) {
             break;
         }
     }

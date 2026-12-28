@@ -27,7 +27,12 @@ ArtCraft marks from `docs/brand` are not bundled.
 
 ## Reviewing drawings
 
-- Open (`Ctrl+O`) or drop a drawing into the window. One drawing per window.
+- Select several drawings with Open (`Ctrl+O`) or drop them into the window.
+  Each drawing has its own tab, view, layout, layer visibility and measurements.
+  On Windows, opening another file from Explorer also adds a tab.
+- Click a tab or use `Ctrl+Tab` / `Ctrl+Shift+Tab` to switch. Scroll over the
+  strip to reach more tabs. Hover over a filename for its full path.
+- Use `+` to open more drawings. Close a tab with its ×, a middle click or `Ctrl+W`.
 - Zoom with the wheel, drag with the left/middle mouse button to pan, and
   double-click or press `Home` to fit the drawing.
 - Show the Layers panel to filter names and switch visibility in memory.
@@ -39,7 +44,7 @@ ArtCraft marks from `docs/brand` are not bundled.
 
 The viewer provides no drawing save, entity editing, command execution or
 autosave. Layer visibility, active space and camera changes are transient.
-Read notes and unsupported/proxy-object warnings remain visible. Source drawings
+Select Read notes for font and object warnings on the current drawing. Source drawings
 are opened for reading only.
 
 ## Performance and limits
@@ -47,7 +52,7 @@ are opened for reading only.
 The viewer defaults to GPU drawing on a hardware adapter, using the editor's
 backend extracted into `cadcraft-render-wgpu`. This shared L5 adapter has no
 editing-engine dependency; the upstream editor can re-export the same API. The viewer
-uses four-sample antialiasing. The GPU checkbox/status identifies the active
+uses four-sample antialiasing for GPU drawing. The GPU checkbox/status identifies the active
 drawing backend; its tooltip names the actual adapter. Uncheck it or launch with
 `--cpu` to use CPU rasterization. Reported drawing errors disable GPU drawing;
 complete device loss may still require restarting the app.
@@ -67,6 +72,12 @@ drawing does not promise faster parsing or better format compatibility.
 In CPU mode a cached display list is reused; only one raster request is in flight,
 and the latest desired view is retained while the previous image follows the
 camera. CPU raster dimensions are bounded uniformly to 4096 pixels per side.
+Large drawings use parallel tiles. A margin around the viewport lets short
+pans reuse the current image. Zoom gestures refresh at full resolution after
+the wheel settles. On Windows, `--software` selects Microsoft software rendering
+for both the window and the drawing when the DX12 software adapter is available.
+On integrated graphics the viewer queues file opens one at a time to limit
+peak memory consumption.
 Layer changes are batched; superseded operations use per-request cancellation
 tokens. DWG parsing itself is not yet interruptible. Explicit PDF exports keep
 their queue position. Do not infer a speed improvement for every drawing.

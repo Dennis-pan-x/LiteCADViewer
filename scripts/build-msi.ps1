@@ -1,4 +1,4 @@
-param([string]$Version = '0.1.5')
+param([string]$Version = '0.1.8')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $package = Join-Path $root "dist\LiteCADViewer-$Version-windows-x64"
